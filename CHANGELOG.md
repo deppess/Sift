@@ -2,10 +2,25 @@
 
 ## Unreleased
 
+## 1.0.5 - 2026-11-17
+
+### Refresh and local experience
+
 - `sift refresh` updates app and package data without waiting for changelog scraping; `sift fetch` warms changelogs separately from the cached inventory. Fresh successful lookups that omit the installed version are not repeated until the target changes or the cache expires.
 - Interactive terminal output uses a restrained blue-and-orange palette and a small list mark inspired by the app icon. Redirected text, `--no-color`, and JSON remain plain.
 - Ctrl+C during `sift fetch` stops new lookups, cancels active requests and page renderers, waits for in-flight transactions to finish, keeps completed changelogs, and exits with status 130.
 - Local app builds include the artwork in `Assets/icon.png` as the signed macOS app icon.
+- Homebrew target matching indexes each prefix's outdated snapshot once while preserving per-package version-mismatch handling.
+
+### Changelog discovery and safety
+
+- Relative links in `robots.txt`, nested sitemaps, HTML pages, and advertised feeds resolve against the right page. Sitemap discovery stays on the vendor's domain, and a page's `<base href>` is used only on its own public HTTPS host.
+- Redirected pages, release-note links, and feeds resolve relative links against the final response URL, including on cache hits and after HTTP 304 revalidation. Existing 1.x databases upgrade in place to schema 20; older changelog cache entries revalidate once to learn the final URL.
+- Unsafe cached URLs and HTML attribute lookalikes are ignored; the updated HTML and feed paths avoid force-unwrapping parsed values.
+
+### Licensing
+
+- Licensed under PolyForm Strict 1.0.0 instead of AGPL-3.0-or-later. See `LICENSE` and `NOTICE`.
 
 ## 1.0.4 - 2026-11-02
 
