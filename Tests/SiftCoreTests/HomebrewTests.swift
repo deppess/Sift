@@ -500,6 +500,53 @@ final class HomebrewTests: XCTestCase {
         XCTAssertTrue(inventory.prefixes.first?.warnings.first?.contains("widget") ?? false)
     }
 
+    func testTargetMatchingKeepsPrefixesKindsAndVersionMismatchesSeparate() throws {
+        let url = temporaryDatabaseURL()
+        defer { removeDatabase(at: url) }
+        let coordinator = RefreshCoordinator(database: try Database(url: url))
+        let formula = homebrewPackage(kind: .formula, name: "widget")
+        let cask = homebrewPackage(kind: .cask, name: "widget")
+        let otherPrefix = HomebrewPackage(
+            prefix: "/usr/local", kind: .formula, name: "widget", fullName: "widget", tap: "homebrew/core",
+            ownership: .explicitlyRequested, installedVersion: "1.0", sourceURL: nil, artifactPaths: [], autoUpdates: false)
+        let missing = homebrewPackage(kind: .formula, name: "missing")
+        let inventory = HomebrewInventory(prefixes: [
+            HomebrewPrefixInventory(
+                prefix: formula.prefix, packages: [formula, cask, missing], complete: true,
+                outdatedCandidates: [
+                    HomebrewOutdatedCandidate(kind: .formula, name: "widget", installedVersions: ["0.9"], availableVersion: "9.0"),
+                    HomebrewOutdatedCandidate(kind: .formula, name: "widget", installedVersions: ["1.0"], availableVersion: "2.0"),
+                    HomebrewOutdatedCandidate(kind: .cask, name: "widget", installedVersions: ["0.9"], availableVersion: "3.0")
+                ], warnings: []),
+            HomebrewPrefixInventory(
+                prefix: otherPrefix.prefix, packages: [otherPrefix], complete: true,
+                outdatedCandidates: [
+                    HomebrewOutdatedCandidate(kind: .formula, name: "widget", installedVersions: ["1.0"], availableVersion: "4.0")
+                ], warnings: [])
+        ])
+        let targets = coordinator.resolveTargets(packages: [formula, cask, otherPrefix, missing], inventory: inventory)
+        if case let .resolved(target)? = targets[HomebrewPackageKey(formula)] {
+            XCTAssertEqual(target.version, "2.0")
+        } else {
+            XCTFail("Expected the matching formula version")
+        }
+        if case let .resolved(target)? = targets[HomebrewPackageKey(otherPrefix)] {
+            XCTAssertEqual(target.version, "4.0")
+        } else {
+            XCTFail("Expected the other prefix's version")
+        }
+        switch targets[HomebrewPackageKey(cask)] {
+        case .transientFailure?: break
+        default:
+            XCTFail("Expected a cask version mismatch")
+        }
+        switch targets[HomebrewPackageKey(missing)] {
+        case .unavailable?: break
+        default:
+            XCTFail("Expected no target for the missing package")
+        }
+    }
+
     func testRefreshCoordinatorRetainsCachedHomebrewTargetWhenInfoAndOutdatedDisagree() throws {
         let url = temporaryDatabaseURL()
         defer { removeDatabase(at: url) }

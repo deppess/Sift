@@ -145,7 +145,7 @@ public struct RefreshCoordinator: Sendable {
         lookups.map { path in Concurrent { receipts.package(for: path) } }.forEach { $0.wait() }
         var replacements: [String: NativeUpdateCheck] = [:]
         for check in unanswered {
-            let application = byPath[check.path]!
+            guard let application = byPath[check.path] else { continue }
             let siblings = answered.filter { vendor($0.application) == vendor(application) }
             guard !siblings.isEmpty else { continue }
             let folder = (application.path as NSString).deletingLastPathComponent
@@ -235,15 +235,19 @@ public struct RefreshCoordinator: Sendable {
         return HomebrewPhase(inventory: phase.inventory, targets: phase.targets, notes: notes, results: phase.results + [result])
     }
 
-    private func resolveTargets(packages: [HomebrewPackage], inventory: HomebrewInventory) -> [HomebrewPackageKey: HomebrewTargetResolution] {
+    func resolveTargets(packages: [HomebrewPackage], inventory: HomebrewInventory) -> [HomebrewPackageKey: HomebrewTargetResolution] {
+        // `brew outdated` uses short names, not tap-qualified names. Index each prefix's
+        // candidates once instead of scanning every prefix and candidate for every package.
+        let candidates = Dictionary(
+            inventory.prefixes.map { ($0.prefix, Dictionary(grouping: $0.outdatedCandidates, by: \.name)) },
+            uniquingKeysWith: { first, _ in first })
         var targets: [HomebrewPackageKey: HomebrewTargetResolution] = [:]
         for package in packages {
             // `brew outdated --json=v2` does not report a tap-qualified full name, only the short
             // name, so candidates are matched on short name; Homebrew enforces name uniqueness per
             // prefix, so a genuine cross-tap collision is the one case this can't disambiguate, and
             // it surfaces as "not reported as outdated" rather than a guess.
-            let outdatedCandidates = inventory.prefixes.first(where: { $0.prefix == package.prefix })?.outdatedCandidates ?? []
-            let sameFormula = outdatedCandidates.filter { $0.kind == package.kind && $0.name == package.name }
+            let sameFormula = candidates[package.prefix]?[package.name]?.filter { $0.kind == package.kind } ?? []
             let key = HomebrewPackageKey(package)
             if let candidate = sameFormula.first(where: { $0.installedVersions.contains(package.installedVersion) }) {
                 if package.autoUpdates, bundlesAlreadyUpdated(package, to: candidate.availableVersion) {
