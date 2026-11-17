@@ -7,7 +7,9 @@ extension Database {
         lock.lock()
         defer { lock.unlock() }
         var response: CachedMetadataResponse?
-        try withStatement("SELECT status_code, body, etag, last_modified, validated_at FROM metadata_http_cache WHERE request_url = ? AND resource_kind = ?;") {
+        try withStatement(
+            "SELECT status_code, body, etag, last_modified, validated_at, final_url FROM metadata_http_cache WHERE request_url = ? AND resource_kind = ?;"
+        ) {
             statement in
             try bind(statement, [.text(url), .text(resourceKind)])
             if try stepRow(statement) {
@@ -21,22 +23,25 @@ extension Database {
                 }
                 response = CachedMetadataResponse(
                     statusCode: Int(sqlite3_column_int(statement, 0)), body: body, etag: optionalText(statement, column: 2),
-                    lastModified: optionalText(statement, column: 3), validatedAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 4)))
+                    lastModified: optionalText(statement, column: 3), validatedAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 4)),
+                    finalURL: optionalText(statement, column: 5))
             }
         }
         return response
     }
 
-    public func storeMetadataResponse(url: String, resourceKind: String, statusCode: Int, body: Data?, etag: String?, lastModified: String?, validatedAt: Date)
+    public func storeMetadataResponse(
+        url: String, resourceKind: String, statusCode: Int, body: Data?, etag: String?, lastModified: String?, validatedAt: Date, finalURL: String? = nil
+    )
         throws
     {
         lock.lock()
         defer { lock.unlock() }
         try run(
-            "INSERT INTO metadata_http_cache (request_url, resource_kind, status_code, body, etag, last_modified, validated_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(request_url, resource_kind) DO UPDATE SET status_code = excluded.status_code, body = excluded.body, etag = excluded.etag, last_modified = excluded.last_modified, validated_at = excluded.validated_at;",
+            "INSERT INTO metadata_http_cache (request_url, resource_kind, status_code, body, etag, last_modified, validated_at, final_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(request_url, resource_kind) DO UPDATE SET status_code = excluded.status_code, body = excluded.body, etag = excluded.etag, last_modified = excluded.last_modified, validated_at = excluded.validated_at, final_url = excluded.final_url;",
             bindings: [
                 .text(url), .text(resourceKind), .int(Int32(statusCode)), .blob(body), .optionalText(etag), .optionalText(lastModified),
-                .double(validatedAt.timeIntervalSince1970)
+                .double(validatedAt.timeIntervalSince1970), .optionalText(finalURL)
             ])
     }
 

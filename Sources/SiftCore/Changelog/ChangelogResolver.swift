@@ -137,7 +137,8 @@ public struct ChangelogResolver: Sendable {
                     let thin = entries.count < 3 || withText * 2 < entries.count
                     // The update's line counts as the item's too: going from 7 to 8.3, 8.x notes are its own.
                     let sameLine =
-                        ChangelogVersion.sameLine(entries, installed: hints.installed) || hints.latest.map { ChangelogVersion.sameLine(entries, installed: $0) } == true
+                        ChangelogVersion.sameLine(entries, installed: hints.installed)
+                        || hints.latest.map { ChangelogVersion.sameLine(entries, installed: $0) } == true
                     let candidate = Candidate(source: source, entries: entries, covers: coversInstalled, sameLine: sameLine, thin: thin)
                     if versioned, !coversInstalled || thin || !sameLine, extraTries < 2 {
                         partials.append(candidate)
@@ -488,8 +489,12 @@ public struct ChangelogResolver: Sendable {
     }
 
     func fetchText(_ url: URL, resource: MetadataResource) throws -> String {
-        let data = try client.fetch(url, resource: resource).body
-        return String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+        try fetchPage(url, resource: resource).text
+    }
+
+    func fetchPage(_ url: URL, resource: MetadataResource) throws -> (text: String, url: URL) {
+        let response = try client.fetch(url, resource: resource)
+        return (String(data: response.body, encoding: .utf8) ?? String(decoding: response.body, as: UTF8.self), response.finalURL)
     }
 
     /// As many requests at once as the HTTP client allows, so the reading that follows finds

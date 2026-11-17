@@ -8,7 +8,9 @@ extension ChangelogResolver {
     /// page is read as HTML, then through the feeds it advertises, then through the JSON it embeds
     /// for its scripts, and last rendered in WebKit when its content is built by scripts.
     func page(_ url: URL, name: String = "", installed: String? = nil, known: Bool = false) throws -> [ChangelogEntry] {
-        let html = try fetchText(url, resource: .changelogPage)
+        let page = try fetchPage(url, resource: .changelogPage)
+        let html = page.text
+        let url = page.url
         let isChangelogPage = known || Self.looksLikeChangelogURL(url)
         // A homepage's own text, then its changelog links, and only then its feeds (often a
         // blog covering other products) and embedded data.
@@ -22,8 +24,8 @@ extension ChangelogResolver {
             // way to a changelog it links that has it.
             if !isChangelogPage, let installed, ChangelogVersion.installedIndex(in: entries, installed: installed) == nil {
                 for link in Self.changelogLinks(in: html, base: url).prefix(2) {
-                    guard let text = try? fetchText(link, resource: .changelogPage) else { continue }
-                    let linked = read(text, url: link, render: true)
+                    guard let fetched = try? fetchPage(link, resource: .changelogPage) else { continue }
+                    let linked = read(fetched.text, url: fetched.url, render: true)
                     if fits(linked), ChangelogVersion.installedIndex(in: linked, installed: installed) != nil { return linked }
                 }
             }
@@ -34,17 +36,17 @@ extension ChangelogResolver {
             let years = Self.yearSections(in: html, base: url)
             var found: [ChangelogEntry] = []
             for year in years.prefix(2) {
-                guard let text = try? fetchText(year, resource: .changelogPage) else { continue }
-                found = Self.merge(found, read(text, url: year, render: true))
+                guard let fetched = try? fetchPage(year, resource: .changelogPage) else { continue }
+                found = Self.merge(found, read(fetched.text, url: fetched.url, render: true))
             }
             if ChangelogDocument.isMeaningful(found), found.count >= 3, fits(found) { return found }
         }
         // A changelog hub listing another product first (LM Studio's /changelog is Bionic's) links
         // the item's own section (/changelog/lmstudio).
         if isChangelogPage, let section = Self.productSection(in: html, base: url, name: name),
-            let text = try? fetchText(section, resource: .changelogPage)
+            let fetched = try? fetchPage(section, resource: .changelogPage)
         {
-            let found = read(text, url: section, render: true)
+            let found = read(fetched.text, url: fetched.url, render: true)
             if ChangelogDocument.isMeaningful(found), fits(found) { return found }
         }
         // A homepage that links the project's own GitHub repository (same name as the item):
@@ -67,13 +69,13 @@ extension ChangelogResolver {
                 continue
             }
             if client.debug { MetadataHTTPClient.trace("following changelog link \(link.absoluteString)") }
-            let linked: String
-            do { linked = try fetchText(link, resource: .changelogPage) } catch { linkError = linkError ?? error; continue }
-            var linkedEntries = read(linked, url: link, render: true)
-            if !fits(linkedEntries), let section = Self.productSection(in: linked, base: link, name: name),
-                let text = try? fetchText(section, resource: .changelogPage)
+            let linked: (text: String, url: URL)
+            do { linked = try fetchPage(link, resource: .changelogPage) } catch { linkError = linkError ?? error; continue }
+            var linkedEntries = read(linked.text, url: linked.url, render: true)
+            if !fits(linkedEntries), let section = Self.productSection(in: linked.text, base: linked.url, name: name),
+                let fetched = try? fetchPage(section, resource: .changelogPage)
             {
-                let found = read(text, url: section, render: true)
+                let found = read(fetched.text, url: fetched.url, render: true)
                 if ChangelogDocument.isMeaningful(found), fits(found) { return found }
                 if linkedEntries.isEmpty { linkedEntries = found }
             }
@@ -97,17 +99,17 @@ extension ChangelogResolver {
             // Of the top few, the one with the installed version, or else the most versions.
             var best: [ChangelogEntry] = []
             for candidate in discoverChangelogPages(near: url, name: name).prefix(6) {
-                guard let text = try? fetchText(candidate, resource: .changelogPage)
+                guard let fetched = try? fetchPage(candidate, resource: .changelogPage)
                 else { continue }
-                var found = read(text, url: candidate, render: true)
+                var found = read(fetched.text, url: fetched.url, render: true)
                 // An index of editions ("/release-notes" listing Mac, Windows, Linux) leads to the Mac one.
                 if found.count < 3,
-                    let mac = HTMLMarkdown.links(in: text, base: candidate).map(\.url).first(where: { link in
-                        link.host == candidate.host && link.path.hasPrefix(candidate.path) && link.path != candidate.path
+                    let mac = HTMLMarkdown.links(in: fetched.text, base: fetched.url).map(\.url).first(where: { link in
+                        link.host == fetched.url.host && link.path.hasPrefix(fetched.url.path) && link.path != fetched.url.path
                             && ["mac", "macos", "osx"].contains(link.lastPathComponent.lowercased())
-                    }), let macText = try? fetchText(mac, resource: .changelogPage)
+                    }), let macPage = try? fetchPage(mac, resource: .changelogPage)
                 {
-                    found = read(macText, url: mac, render: true)
+                    found = read(macPage.text, url: macPage.url, render: true)
                 }
                 guard ChangelogDocument.isMeaningful(found), found.count >= 3, fits(found) else { continue }
                 if client.debug { MetadataHTTPClient.trace("discovered changelog page \(candidate.absoluteString): \(found.count) versions") }
@@ -232,22 +234,24 @@ extension ChangelogResolver {
         warm(hosts.compactMap { URL(string: "https://\($0)/robots.txt") }, resource: .changelogPage)
         for site in hosts {
             guard let robotsURL = URL(string: "https://\(site)/robots.txt") else { continue }
-            let robots: String
-            do { robots = try fetchText(robotsURL, resource: .changelogPage) } catch let error as MetadataHTTPError
+            let robots: (text: String, url: URL)
+            do { robots = try fetchPage(robotsURL, resource: .changelogPage) } catch let error as MetadataHTTPError
                 where site != host && error.isUnreachableHost
-            { liveHosts.removeAll { $0 == site }; continue } catch { robots = "" }
-            var maps = robots.matches(of: #/(?im)^sitemap:\s*(\S+)/#).compactMap { URL(string: String($0.1)) }
+            { liveHosts.removeAll { $0 == site }; continue } catch { robots = ("", robotsURL) }
+            var maps = robots.text.matches(of: #/(?im)^sitemap:\s*(\S+)/#).compactMap {
+                Self.sitemapURL(String($0.1), relativeTo: robots.url, domain: domain)
+            }
             if maps.isEmpty, let fallback = URL(string: "https://\(site)/sitemap.xml") { maps = [fallback] }
             var fetched = 0
             var queue = Array(maps.prefix(3))
             while let map = queue.first, fetched < 6 {
                 queue.removeFirst()
                 fetched += 1
-                guard let mapHost = map.host?.lowercased(), HomebrewCaskCatalog.vendorDomain(mapHost) == domain,
-                    let xml = try? fetchText(map, resource: .changelogPage)
+                guard let sitemap = try? fetchPage(map, resource: .changelogPage),
+                    sitemap.url.host.flatMap(HomebrewCaskCatalog.vendorDomain) == domain
                 else { continue }
-                for match in xml.matches(of: #/<loc>\s*([^<\s]+)\s*</loc>/#) {
-                    guard let url = URL(string: HTMLText.decodeEntities(String(match.1))) else { continue }
+                for match in sitemap.text.matches(of: #/<loc>\s*([^<\s]+)\s*</loc>/#) {
+                    guard let url = Self.sitemapURL(String(match.1), relativeTo: sitemap.url, domain: domain) else { continue }
                     if url.pathExtension.lowercased() == "xml" {
                         if Self.sitemapLooksRelevant(url) { queue.append(url) }
                     } else if Self.looksLikeChangelogURL(url) {
@@ -279,6 +283,13 @@ extension ChangelogResolver {
             guard let body = try? client.fetch(url, resource: .changelogPage).body else { return false }
             return bodies.insert(body).inserted
         }
+    }
+
+    private static func sitemapURL(_ value: String, relativeTo base: URL, domain: String) -> URL? {
+        guard let url = URL(string: HTMLText.decodeEntities(value), relativeTo: base)?.absoluteURL,
+            isPublicHTTPSURL(url), url.host.flatMap(HomebrewCaskCatalog.vendorDomain) == domain
+        else { return nil }
+        return url
     }
 
     /// Child sitemaps worth opening: pages, docs, or changelogs, not blog posts or products by locale.

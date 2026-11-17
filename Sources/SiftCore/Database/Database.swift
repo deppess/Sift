@@ -92,7 +92,7 @@ public enum DatabaseError: Error, LocalizedError {
 }
 
 public final class Database: @unchecked Sendable {
-    static let schemaVersion = 19
+    static let schemaVersion = 20
     /// The 1.0.0 schema every database starts from; later versions are applied as steps on top.
     static let baselineSchemaVersion = 15
     var handle: OpaquePointer?
@@ -371,6 +371,10 @@ public final class Database: @unchecked Sendable {
                 try execute(Self.schema19)
                 version = 19
             }
+            if version < 20 {
+                try execute(Self.schema20)
+                version = 20
+            }
             try execute("COMMIT;")
         } catch {
             try? execute("ROLLBACK;")
@@ -454,6 +458,13 @@ public final class Database: @unchecked Sendable {
     static let schema19 = """
         ALTER TABLE changelog_state ADD COLUMN checked_versions TEXT;
         INSERT INTO schema_migrations (version) VALUES (19);
+        """
+
+    /// Relative links in a redirected document resolve against the final response URL. Keep it
+    /// alongside the cached body so cache hits resolve the same links as fresh downloads.
+    static let schema20 = """
+        ALTER TABLE metadata_http_cache ADD COLUMN final_url TEXT;
+        INSERT INTO schema_migrations (version) VALUES (20);
         """
 
     private func createBaselineSchema() throws {

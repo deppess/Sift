@@ -58,7 +58,7 @@ enum HTMLMarkdown {
                     newline(2)
                 } else {
                     newline(2)
-                    output += String(repeating: "#", count: Int(String(name.last!))!) + " "
+                    output += String(repeating: "#", count: name.last?.wholeNumberValue ?? 1) + " "
                 }
             case "li":
                 if !isClosing {
@@ -104,16 +104,38 @@ enum HTMLMarkdown {
         return ChangelogDocument.tidy(lines.joined(separator: "\n"))
     }
 
+    /// HTML's first base URL applies to relative links in the page's head. An unrelated
+    /// host must not redirect discovery just by supplying a `<base>` element.
+    static func linkBase(in html: String, page: URL) -> URL {
+        guard let head = html.firstMatch(of: #/(?is)<head\b[^>]*>(.*?)</head\s*>/#),
+            let tag = String(head.1)
+                .replacingOccurrences(
+                    of: #"(?is)<!--.*?-->|<script\b[^>]*>.*?</script\s*>|<style\b[^>]*>.*?</style\s*>"#, with: "", options: .regularExpression
+                )
+                .firstMatch(of: #/(?is)<base\b[^>]*>/#),
+            let href = String(tag.0).firstMatch(of: #/(?i)\s+href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))/#),
+            let url = resolvedLink(String(href.1 ?? href.2 ?? href.3 ?? ""), base: page),
+            url.host?.lowercased() == page.host?.lowercased()
+        else { return page }
+        return url
+    }
+
+    static func resolvedLink(_ raw: String, base: URL) -> URL? {
+        let href = HTMLText.decodeEntities(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !href.isEmpty, !href.hasPrefix("#"), !href.hasPrefix("\\"),
+            let url = URL(string: href, relativeTo: base)?.absoluteURL, isPublicHTTPSURL(url)
+        else { return nil }
+        return url
+    }
+
     /// Every `<a href>` on the page with its visible text, resolved against `base`.
     static func links(in html: String, base: URL) -> [(text: String, url: URL)] {
         var links: [(String, URL)] = []
+        let linkBase = linkBase(in: html, page: base)
         // Minified pages leave attribute values unquoted (href=/mac/app/versionhistory/).
-        for match in html.matches(of: #/(?is)<a\s[^>]*?href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))[^>]*>(.*?)</a>/#) {
+        for match in html.matches(of: #/(?is)<a\b[^>]*?\s+href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))[^>]*>(.*?)</a>/#) {
             let raw = match.1 ?? match.2 ?? match.3 ?? ""
-            // An href escaped for a script string (href=\"…\") isn't a link.
-            guard !raw.isEmpty, !raw.hasPrefix("#"), !raw.hasPrefix("\\") else { continue }
-            let href = HTMLText.decodeEntities(String(raw)).trimmingCharacters(in: .whitespaces)
-            guard let url = URL(string: href, relativeTo: base)?.absoluteURL, url.scheme?.lowercased() == "https" else { continue }
+            guard let url = resolvedLink(String(raw), base: linkBase) else { continue }
             let text = HTMLText.plainText(from: String(match.4)).trimmingCharacters(in: .whitespacesAndNewlines)
             links.append((text, url))
         }

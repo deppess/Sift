@@ -73,6 +73,11 @@ final class MetadataURLProtocol: URLProtocol {
             client?.urlProtocol(self, didFailWithError: MetadataHTTPError.invalidResponse)
             return
         }
+        if (300...399).contains(result.0), let location = result.2["Location"], let destination = URL(string: location, relativeTo: url)?.absoluteURL {
+            client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: destination), redirectResponse: response)
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         if let data = result.1 { client?.urlProtocol(self, didLoad: data) }
         client?.urlProtocolDidFinishLoading(self)

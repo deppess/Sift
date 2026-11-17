@@ -51,8 +51,8 @@ extension ChangelogResolver {
         }
         // CHANGELOG before NEWS or HISTORY: it's the one most often kept current.
         return found.sorted {
-            changelogFileNames.firstIndex(of: $0.deletingPathExtension().lastPathComponent.lowercased())! < changelogFileNames.firstIndex(
-                of: $1.deletingPathExtension().lastPathComponent.lowercased())!
+            (changelogFileNames.firstIndex(of: $0.deletingPathExtension().lastPathComponent.lowercased()) ?? .max)
+                < (changelogFileNames.firstIndex(of: $1.deletingPathExtension().lastPathComponent.lowercased()) ?? .max)
         }
     }
 
@@ -75,7 +75,8 @@ extension ChangelogResolver {
     // MARK: Sparkle
 
     func sparkle(_ url: URL, padding: Bool) throws -> [ChangelogEntry] {
-        let items = try SparkleAppcastParser.parse(client.fetch(url, resource: .sparkleAppcast).body)
+        let feed = try client.fetch(url, resource: .sparkleAppcast)
+        let items = try SparkleAppcastParser.parse(feed.body)
             .filter(\.isDefaultChannel)
             .sorted { SparkleVersion.compare($0.version, $1.version, padding: padding) == .orderedDescending }
         // Each item's own notes and, when those are a placeholder, the page they link to: the
@@ -83,7 +84,7 @@ extension ChangelogResolver {
         let notes = items.map { item -> (content: String, link: URL?) in
             let content = item.releaseNotesHTML.map { HTMLMarkdown.convert($0) } ?? ""
             guard ChangelogDocument.isPlaceholder(content) else { return (content, nil) }
-            let embedded = item.releaseNotesHTML.flatMap { html in HTMLMarkdown.links(in: html, base: url).first?.url }
+            let embedded = item.releaseNotesHTML.flatMap { html in HTMLMarkdown.links(in: html, base: feed.finalURL).first?.url }
             let link = item.releaseNotesURL.flatMap(URL.init(string:)) ?? embedded
             return (content, link.flatMap { isPublicHTTPSURL($0) && $0.host != nil ? $0 : nil })
         }
@@ -128,7 +129,7 @@ extension ChangelogResolver {
                     }()
                     let unsplit = split.isEmpty && !ChangelogDocument.isPlaceholder(whole) ? whole : nil
                     content = own ?? single ?? unsplit ?? content
-                    source = link.absoluteString
+                    source = page.url.absoluteString
                     // Older items in the same feed usually link to the same page.
                     if split.count > 1 { linkedSplit = split }
                     // Pages for one version each: the rest are read together. Which one each item
@@ -153,9 +154,9 @@ extension ChangelogResolver {
         // A full-history page fills in the versions the feed itself no longer lists.
         if let full = items.lazy.compactMap({ $0.fullReleaseNotesURL?.trimmingCharacters(in: .whitespacesAndNewlines) }).compactMap(URL.init(string:)).first,
             isPublicHTTPSURL(full),
-            let text = try? fetchText(full, resource: .changelogPage)
+            let fetched = try? fetchPage(full, resource: .changelogPage)
         {
-            let history = read(text, url: full, render: true)
+            let history = read(fetched.text, url: fetched.url, render: true)
             if ChangelogDocument.isMeaningful(history) { return Self.merge(entries, history) }
         }
         return entries
@@ -164,12 +165,13 @@ extension ChangelogResolver {
     /// A release-notes page a feed item links to, and its entries.
     struct LinkedPage: Sendable {
         let html: String
+        let url: URL
         let split: [ChangelogEntry]
     }
 
     private func readLinkedPage(_ link: URL) -> LinkedPage? {
-        guard let html = try? fetchText(link, resource: .changelogPage) else { return nil }
-        return LinkedPage(html: html, split: read(html, url: link, render: true))
+        guard let fetched = try? fetchPage(link, resource: .changelogPage) else { return nil }
+        return LinkedPage(html: fetched.text, url: fetched.url, split: read(fetched.text, url: fetched.url, render: true))
     }
 
     /// Several linked pages read at once; one that can't be fetched is left out and tried again
@@ -230,10 +232,11 @@ extension ChangelogResolver {
     // MARK: Steam
 
     func steamNews(_ appID: String) throws -> [ChangelogEntry] {
-        guard appID.allSatisfy(\.isNumber) else { throw MetadataHTTPError.unsupportedURL }
+        guard !appID.isEmpty, appID.allSatisfy({ $0.isASCII && $0.isNumber }) else { throw MetadataHTTPError.unsupportedURL }
         // Steam's own client posts its update notes to its blog feed, not as announcements.
         let feeds = appID == "593110" ? "" : "&feeds=steam_community_announcements"
-        let url = URL(string: "https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?appid=\(appID)&count=100&maxlength=0&format=json\(feeds)")!
+        guard let url = URL(string: "https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?appid=\(appID)&count=100&maxlength=0&format=json\(feeds)")
+        else { throw MetadataHTTPError.unsupportedURL }
         guard let document = try JSONSerialization.jsonObject(with: client.fetch(url, resource: .steamNews).body) as? [String: Any],
             let news = (document["appnews"] as? [String: Any])?["newsitems"] as? [[String: Any]]
         else { throw MetadataHTTPError.invalidResponse }
@@ -330,8 +333,9 @@ extension ChangelogResolver {
     /// A page for one version: its own entry when the page splits by version, or else the whole
     /// page as that version's notes.
     private func versionPage(_ url: URL, version: String) throws -> [ChangelogEntry] {
-        let html = try fetchText(url, resource: .changelogPage)
-        let split = read(html, url: url, render: true)
+        let fetched = try fetchPage(url, resource: .changelogPage)
+        let html = fetched.text
+        let split = read(html, url: fetched.url, render: true)
         // Split only when the sections say something (not VS Code's monthly page, whose
         // sub-headings carry versions of extensions with no text of their own).
         let withText = split.filter { !ChangelogDocument.isPlaceholder($0.content) }.count
@@ -342,7 +346,7 @@ extension ChangelogResolver {
         }
         let whole = HTMLMarkdown.convert(html)
         return whole.isEmpty || ChangelogDocument.isPlaceholder(whole)
-            ? split : [ChangelogEntry(version: version, content: whole, sourceURL: url.absoluteString)]
+            ? split : [ChangelogEntry(version: version, content: whole, sourceURL: fetched.url.absoluteString)]
     }
 
     /// The latest few Temurin releases of a Java version, each with the OpenJDK issues it fixes.

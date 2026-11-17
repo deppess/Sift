@@ -35,6 +35,7 @@ public enum MetadataResource: Equatable, Sendable {
 
 public struct MetadataHTTPResponse: Sendable {
     public let body: Data
+    public let finalURL: URL
 }
 
 public struct CachedMetadataResponse: Sendable {
@@ -43,6 +44,7 @@ public struct CachedMetadataResponse: Sendable {
     public let etag: String?
     public let lastModified: String?
     public let validatedAt: Date
+    public let finalURL: String?
 }
 
 public enum MetadataHTTPError: LocalizedError {
@@ -196,10 +198,14 @@ public final class MetadataHTTPClient: @unchecked Sendable {
         let timestamp = now()
         let cached = try database.cachedMetadataResponse(url: key, resourceKind: policy.cacheKey).map { decodedCache($0, policy: policy) }
         let age = cached.map { timestamp.timeIntervalSince($0.validatedAt) }
-        if let cached, let age, age >= 0, age < policy.maxAge {
+        // A pre-v20 changelog cache has no final URL. Revalidate once even when its body is
+        // fresh, so relative links do not silently resolve against an old redirect source.
+        if let cached, let age, age >= 0, age < policy.maxAge,
+            !policy.requiresFinalURL || cached.statusCode == 404 || cached.finalURL != nil
+        {
             if cached.statusCode == 404 { throw MetadataHTTPError.notFound }
             guard let body = cached.body else { throw MetadataHTTPError.invalidResponse }
-            return MetadataHTTPResponse(body: body)
+            return MetadataHTTPResponse(body: body, finalURL: cachedFinalURL(cached, requested: url, policy: policy))
         }
         if let failure = failures.withLock({ $0[key] }) { throw failure }
         if policy.serialGitHub {
@@ -253,10 +259,11 @@ public final class MetadataHTTPClient: @unchecked Sendable {
             try database.storeMetadataResponse(
                 url: key, resourceKind: policy.cacheKey, statusCode: cached.statusCode, body: encodedCacheBody(cached.body, policy: policy),
                 etag: response.value(forHTTPHeaderField: "ETag") ?? cached.etag,
-                lastModified: response.value(forHTTPHeaderField: "Last-Modified") ?? cached.lastModified, validatedAt: validatedAt)
+                lastModified: response.value(forHTTPHeaderField: "Last-Modified") ?? cached.lastModified, validatedAt: validatedAt,
+                finalURL: response.url?.absoluteString ?? cached.finalURL)
             if cached.statusCode == 404 { throw MetadataHTTPError.notFound }
             guard let body = cached.body else { throw MetadataHTTPError.invalidResponse }
-            return MetadataHTTPResponse(body: body)
+            return MetadataHTTPResponse(body: body, finalURL: response.url ?? cachedFinalURL(cached, requested: url, policy: policy))
         }
         if response.statusCode == 404 {
             try database.storeMetadataResponse(
@@ -271,8 +278,14 @@ public final class MetadataHTTPClient: @unchecked Sendable {
         guard (200...299).contains(response.statusCode) else { throw MetadataHTTPError.transport("Metadata server returned HTTP \(response.statusCode).") }
         try database.storeMetadataResponse(
             url: key, resourceKind: policy.cacheKey, statusCode: response.statusCode, body: encodedCacheBody(data, policy: policy),
-            etag: response.value(forHTTPHeaderField: "ETag"), lastModified: response.value(forHTTPHeaderField: "Last-Modified"), validatedAt: validatedAt)
-        return MetadataHTTPResponse(body: data)
+            etag: response.value(forHTTPHeaderField: "ETag"), lastModified: response.value(forHTTPHeaderField: "Last-Modified"), validatedAt: validatedAt,
+            finalURL: response.url?.absoluteString)
+        return MetadataHTTPResponse(body: data, finalURL: response.url ?? url)
+    }
+
+    private func cachedFinalURL(_ cached: CachedMetadataResponse, requested url: URL, policy: MetadataHTTPPolicy) -> URL {
+        guard let final = cached.finalURL.flatMap(URL.init(string:)), isAllowedRedirectURL(final, policy: policy) else { return url }
+        return final
     }
 
     private func policy(for resource: MetadataResource, url: URL) -> MetadataHTTPPolicy {
@@ -312,7 +325,8 @@ public final class MetadataHTTPClient: @unchecked Sendable {
             // Project sites move their changelogs behind redirects to docs hosts and CDNs.
             return MetadataHTTPPolicy(
                 cacheKey: "changelog-page-v1", allowedHosts: [host], responseLimit: 8 * 1_048_576,
-                accept: "text/html, text/markdown, text/plain;q=0.9, */*;q=0.5", compressesCache: true, redirectsToPublicHosts: true)
+                accept: "text/html, text/markdown, text/plain;q=0.9, */*;q=0.5", compressesCache: true, redirectsToPublicHosts: true,
+                requiresFinalURL: true)
         case .packageRegistry:
             return MetadataHTTPPolicy(
                 cacheKey: "package-registry-v1", allowedHosts: ["registry.npmjs.org", "pypi.org", "crates.io", "formulae.brew.sh"],
@@ -363,7 +377,7 @@ public final class MetadataHTTPClient: @unchecked Sendable {
         let decoded = try? (body as NSData).decompressed(using: .lzfse) as Data
         return CachedMetadataResponse(
             statusCode: cached.statusCode, body: decoded, etag: decoded == nil ? nil : cached.etag, lastModified: decoded == nil ? nil : cached.lastModified,
-            validatedAt: decoded == nil ? .distantPast : cached.validatedAt)
+            validatedAt: decoded == nil ? .distantPast : cached.validatedAt, finalURL: cached.finalURL)
     }
 
     private func githubToken() -> String? {
@@ -423,7 +437,7 @@ public final class MetadataHTTPClient: @unchecked Sendable {
     private func blockGitHub(for policy: MetadataHTTPPolicy, until retryAt: Date?) {
         guard let key = policy.rateLimitKey, let retryAt else { return }
         Self.rateLimitLock.withLock {
-            if Self.githubBlockedUntil[key] == nil || Self.githubBlockedUntil[key]! < retryAt {
+            if Self.githubBlockedUntil[key].map({ $0 < retryAt }) ?? true {
                 Self.githubBlockedUntil[key] = retryAt
             }
         }
@@ -544,6 +558,7 @@ private struct MetadataHTTPPolicy: Sendable {
     var compressesCache = false
     /// Redirects may leave `allowedHosts` for any public HTTPS host (see `isPublicHTTPSURL`).
     var redirectsToPublicHosts = false
+    var requiresFinalURL = false
     /// How long a cached response is used without asking the server again. Release notes are
     /// pinned to a version and GitHub's anonymous quota is small, so they keep six hours; sources
     /// that announce new versions are asked again after an hour, as Homebrew's metadata is.

@@ -34,6 +34,105 @@ final class MetadataAndReleaseNotesTests: XCTestCase {
         XCTAssertEqual(try String(decoding: client.fetch(URL(string: requestURL)!, resource: .appStoreLookup).body, as: UTF8.self), "cached")
     }
 
+    func testVersion19MetadataCacheUpgradesWithoutLosingPayload() throws {
+        let url = temporaryDatabaseURL()
+        defer { removeDatabase(at: url) }
+        let request = URL(string: "https://example.com/changelog")!
+        do {
+            let database = try Database(url: url)
+            try database.storeMetadataResponse(
+                url: request.absoluteString, resourceKind: "changelog-page-v1", statusCode: 200, body: Data("cached".utf8), etag: "old",
+                lastModified: nil, validatedAt: .now)
+            try database.execute("ALTER TABLE metadata_http_cache DROP COLUMN final_url; DELETE FROM schema_migrations WHERE version = 20;")
+        }
+        let database = try Database.readOnly(url: url)
+        let cached = try database.cachedMetadataResponse(url: request.absoluteString, resourceKind: "changelog-page-v1")
+        XCTAssertEqual(cached?.body, Data("cached".utf8))
+        XCTAssertNil(cached?.finalURL)
+        XCTAssertEqual(try database.scalarInt("SELECT MAX(version) FROM schema_migrations;"), Database.schemaVersion)
+    }
+
+    func testRedirectFinalURLSurvivesRevalidationAndCacheHits() throws {
+        let url = temporaryDatabaseURL()
+        defer { removeDatabase(at: url) }
+        let database = try Database(url: url)
+        let request = URL(string: "https://example.com/old")!
+        let final = URL(string: "https://docs.example.com/releases/")!
+        let clock = Mutex(Date(timeIntervalSince1970: 1_000))
+        MetadataURLProtocol.handler = { incoming in
+            switch incoming.url?.absoluteString {
+            case request.absoluteString:
+                return (302, nil, ["Location": final.absoluteString])
+            case final.absoluteString:
+                if incoming.value(forHTTPHeaderField: "If-None-Match") == "same" { return (304, nil, [:]) }
+                return (200, Data("releases".utf8), ["ETag": "same"])
+            default:
+                return (404, nil, [:])
+            }
+        }
+        defer { MetadataURLProtocol.handler = nil }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MetadataURLProtocol.self]
+        let client = MetadataHTTPClient(database: database, configuration: configuration, now: { clock.withLock { $0 } })
+        XCTAssertEqual(try client.fetch(request, resource: .changelogPage).finalURL, final)
+        clock.withLock { $0 = $0.addingTimeInterval(7 * 60 * 60) }
+        let revalidated = try client.fetch(request, resource: .changelogPage)
+        XCTAssertEqual(revalidated.body, Data("releases".utf8))
+        XCTAssertEqual(revalidated.finalURL, final)
+        XCTAssertEqual(try database.cachedMetadataResponse(url: request.absoluteString, resourceKind: "changelog-page-v1")?.finalURL, final.absoluteString)
+        MetadataURLProtocol.handler = { _ in
+            XCTFail("Expected a cache hit"); return (404, nil, [:])
+        }
+        XCTAssertEqual(
+            try MetadataHTTPClient(database: database, configuration: configuration, now: { clock.withLock { $0 } })
+                .fetch(request, resource: .changelogPage).finalURL, final)
+    }
+
+    func testLegacyChangelogCacheRevalidatesToLearnRedirectFinalURL() throws {
+        let url = temporaryDatabaseURL()
+        defer { removeDatabase(at: url) }
+        let database = try Database(url: url)
+        let request = URL(string: "https://example.com/old")!
+        let final = URL(string: "https://docs.example.com/releases/")!
+        let timestamp = Date(timeIntervalSince1970: 1_000)
+        let compressed = try (Data("cached".utf8) as NSData).compressed(using: .lzfse) as Data
+        try database.storeMetadataResponse(
+            url: request.absoluteString, resourceKind: "changelog-page-v1", statusCode: 200, body: compressed, etag: "old",
+            lastModified: nil, validatedAt: timestamp)
+        MetadataURLProtocol.handler = { incoming in
+            switch incoming.url?.absoluteString {
+            case request.absoluteString:
+                XCTAssertEqual(incoming.value(forHTTPHeaderField: "If-None-Match"), "old")
+                return (302, nil, ["Location": final.absoluteString])
+            case final.absoluteString:
+                return (304, nil, [:])
+            default: return (404, nil, [:])
+            }
+        }
+        defer { MetadataURLProtocol.handler = nil }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MetadataURLProtocol.self]
+        let client = MetadataHTTPClient(database: database, configuration: configuration, now: { timestamp.addingTimeInterval(1) })
+        let response = try client.fetch(request, resource: .changelogPage)
+        XCTAssertEqual(response.body, Data("cached".utf8))
+        XCTAssertEqual(response.finalURL, final)
+        XCTAssertEqual(try database.cachedMetadataResponse(url: request.absoluteString, resourceKind: "changelog-page-v1")?.finalURL, final.absoluteString)
+    }
+
+    func testUnsafeCachedFinalURLFallsBackToRequestedURL() throws {
+        let url = temporaryDatabaseURL()
+        defer { removeDatabase(at: url) }
+        let database = try Database(url: url)
+        let request = URL(string: "https://itunes.apple.com/lookup?bundleId=unsafe")!
+        let timestamp = Date(timeIntervalSince1970: 1_000)
+        try database.storeMetadataResponse(
+            url: request.absoluteString, resourceKind: "app-store-lookup-v1", statusCode: 200, body: Data("cached".utf8),
+            etag: nil, lastModified: nil, validatedAt: timestamp, finalURL: "http://localhost/private")
+        let client = MetadataHTTPClient(database: database, now: { timestamp.addingTimeInterval(1) })
+        let response = try client.fetch(request, resource: .appStoreLookup)
+        XCTAssertEqual(response.finalURL, request)
+    }
+
     func testMetadataCachePreservesEmptyBlob() throws {
         let url = temporaryDatabaseURL()
         defer { removeDatabase(at: url) }

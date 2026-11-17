@@ -271,7 +271,8 @@ final class ChangelogTests: XCTestCase {
                 + "<span class=\"release__date\">\(date)</span></div><div class=\"release__toggle-icon\"><svg><path d=\"M1\"/></svg></div></summary>"
                 + "<div class=\"release__notes\"><ul><li>\(note)</li></ul></div></details>"
         }
-        let html = "<html><body><h2>Changelog</h2>" + release("1.52.0", "2026-10-22", "Faster sync") + release("1.47.0", "2026-06-11", "New widgets")
+        let html =
+            "<html><body><h2>Changelog</h2>" + release("1.52.0", "2026-10-22", "Faster sync") + release("1.47.0", "2026-06-11", "New widgets")
             + release("1.46.0", "2026-05-02", "Bug fixes") + "</body></html>"
         let entries = ChangelogResolver.pageEntries(html, url: URL(string: "https://aviorapp.com/changelog")!)
         XCTAssertEqual(entries.map(\.version), ["1.52.0", "1.47.0", "1.46.0"])
@@ -285,11 +286,17 @@ final class ChangelogTests: XCTestCase {
             switch request.url!.absoluteString {
             case "https://example.com/onyx.html":
                 // The newest version for each macOS, and a link to the release history.
-                let page = "<html><body><h2>macOS 26: 5.1.2</h2><p>x</p><h2>macOS 15: 5.0.6</h2><p>x</p><h2>macOS 14: 4.8.5</h2><p>x</p>"
+                let page =
+                    "<html><body><h2>macOS 26: 5.1.2</h2><p>x</p><h2>macOS 15: 5.0.6</h2><p>x</p><h2>macOS 14: 4.8.5</h2><p>x</p>"
                     + "<a href=\"onyx_release.html\">Release notes</a></body></html>"
                 return (200, Data(page.utf8), [:])
             case "https://example.com/onyx_release.html":
-                return (200, Data("<html><body><h3>5.1.2</h3><ul><li>Fix</li></ul><h3>5.1.1</h3><ul><li>Icons</li></ul><h3>5.1.0</h3><ul><li>New</li></ul></body></html>".utf8), [:])
+                return (
+                    200,
+                    Data(
+                        "<html><body><h3>5.1.2</h3><ul><li>Fix</li></ul><h3>5.1.1</h3><ul><li>Icons</li></ul><h3>5.1.0</h3><ul><li>New</li></ul></body></html>"
+                            .utf8), [:]
+                )
             default:
                 return (404, nil, [:])
             }
@@ -617,6 +624,34 @@ final class ChangelogTests: XCTestCase {
         XCTAssertEqual(pages.map(\.absoluteString), ["https://example.com/releases"], "every other address is the homepage again")
     }
 
+    func testDiscoveryResolvesRelativeSitemapsAndKeepsPagesOnVendorSite() throws {
+        let database = try Database(url: url)
+        MetadataURLProtocol.handler = { request in
+            switch request.url?.absoluteString {
+            case "https://example.com/robots.txt":
+                return (200, Data("Sitemap: /maps/index.xml\n".utf8), [:])
+            case "https://example.com/maps/index.xml":
+                return (200, Data("<sitemapindex><loc>pages.xml</loc></sitemapindex>".utf8), [:])
+            case "https://example.com/maps/pages.xml":
+                return (
+                    200,
+                    Data(
+                        """
+                        <urlset>
+                        <loc>../notes/release-notes</loc>
+                        <loc>https://unrelated.example.net/release-notes</loc>
+                        </urlset>
+                        """.utf8), [:]
+                )
+            default:
+                return (404, nil, [:])
+            }
+        }
+        let resolver = ChangelogResolver(client: mockedClient(database), environment: [:])
+        let pages = resolver.discoverChangelogPages(near: URL(string: "https://example.com/")!, name: "Example")
+        XCTAssertEqual(pages.map(\.absoluteString), ["https://example.com/notes/release-notes"])
+    }
+
     func testDiscoveryBoundsGuessedWebPageRequests() throws {
         let database = try Database(url: url)
         let lock = NSLock()
@@ -772,6 +807,85 @@ final class ChangelogTests: XCTestCase {
         XCTAssertEqual(
             ChangelogFeeds.advertisedFeeds(in: page, base: URL(string: "https://example.com/")!).map(\.absoluteString),
             ["https://example.com/changelog/rss.xml"])
+    }
+
+    func testHTMLBaseResolvesChangelogLinksAndAdvertisedFeeds() {
+        let page = """
+            <head><base href="/docs/releases/">
+            <link rel="alternate" type="application/rss+xml" href="../rss.xml"></head>
+            <a href="history">Release notes</a>
+            <a data-href="https://unrelated.example.net/fake">Not a link</a>
+            """
+        let url = URL(string: "https://example.com/products/app")!
+        XCTAssertEqual(HTMLMarkdown.links(in: page, base: url).map(\.url.absoluteString), ["https://example.com/docs/releases/history"])
+        XCTAssertEqual(ChangelogFeeds.advertisedFeeds(in: page, base: url).map(\.absoluteString), ["https://example.com/docs/rss.xml"])
+
+        let untrusted = page.replacingOccurrences(of: "/docs/releases/", with: "https://unrelated.example.net/")
+        XCTAssertEqual(HTMLMarkdown.links(in: untrusted, base: url).map(\.url.absoluteString), ["https://example.com/products/history"])
+        XCTAssertEqual(ChangelogFeeds.advertisedFeeds(in: untrusted, base: url).map(\.absoluteString), ["https://example.com/rss.xml"])
+
+        let commented = page.replacingOccurrences(of: "<base href=\"/docs/releases/\">", with: "<!-- <base href=\"/docs/releases/\"> -->")
+        XCTAssertEqual(HTMLMarkdown.links(in: commented, base: url).map(\.url.absoluteString), ["https://example.com/products/history"])
+    }
+
+    func testRedirectedHomepageResolvesLinksFromFinalURLIncludingCachedResponses() throws {
+        let database = try Database(url: url)
+        let original = URL(string: "https://example.com/old")!
+        let destination = URL(string: "https://docs.example.com/app/")!
+        MetadataURLProtocol.handler = { request in
+            switch request.url?.absoluteString {
+            case original.absoluteString:
+                return (302, nil, ["Location": destination.absoluteString])
+            case destination.absoluteString:
+                return (200, Data("<html><body><a href=\"changelog\">Release notes</a></body></html>".utf8), [:])
+            case "https://docs.example.com/app/changelog":
+                return (200, Data("<html><body><h2>3.0</h2><p>Three</p><h2>2.0</h2><p>Two</p><h2>1.0</h2><p>One</p></body></html>".utf8), [:])
+            default:
+                return (404, nil, [:])
+            }
+        }
+        let resolver = ChangelogResolver(client: mockedClient(database), environment: [:])
+        XCTAssertEqual(try resolver.page(original, name: "Example").map(\.version), ["3.0", "2.0", "1.0"])
+        XCTAssertEqual(
+            try database.cachedMetadataResponse(url: original.absoluteString, resourceKind: "changelog-page-v1")?.finalURL,
+            destination.absoluteString)
+        // A fresh cache returns the body without following the redirect again.
+        MetadataURLProtocol.handler = { _ in
+            XCTFail("Expected a cache hit"); return (404, nil, [:])
+        }
+        let cached = ChangelogResolver(client: mockedClient(database), environment: [:])
+        XCTAssertEqual(try cached.page(original, name: "Example").map(\.version), ["3.0", "2.0", "1.0"])
+    }
+
+    func testRedirectedChangelogLinkResolvesAdvertisedFeedFromFinalURL() throws {
+        let database = try Database(url: url)
+        MetadataURLProtocol.handler = { request in
+            switch request.url?.absoluteString {
+            case "https://example.com/":
+                return (200, Data("<html><body><a href=\"go\">Release notes</a></body></html>".utf8), [:])
+            case "https://example.com/go":
+                return (302, nil, ["Location": "https://docs.example.com/app/"])
+            case "https://docs.example.com/app/":
+                return (
+                    200,
+                    Data(
+                        "<html><head><link rel=\"alternate\" type=\"application/rss+xml\" href=\"notes.xml\"></head><body></body></html>".utf8
+                    ), [:]
+                )
+            case "https://docs.example.com/app/notes.xml":
+                return (
+                    200,
+                    Data(
+                        "<rss><channel><item><title>3.0</title><description>Three</description></item><item><title>2.0</title><description>Two</description></item><item><title>1.0</title><description>One</description></item></channel></rss>"
+                            .utf8
+                    ), [:]
+                )
+            default:
+                return (404, nil, [:])
+            }
+        }
+        let resolver = ChangelogResolver(client: mockedClient(database), environment: [:])
+        XCTAssertEqual(try resolver.page(URL(string: "https://example.com/")!, name: "Example").map(\.version), ["3.0", "2.0", "1.0"])
     }
 
     func testReleasesEmbeddedForScriptsAreRead() {

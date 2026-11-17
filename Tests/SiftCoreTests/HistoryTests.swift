@@ -88,6 +88,7 @@ final class HistoryTests: XCTestCase {
                 """
                 DROP TABLE package_transitions; DROP TABLE changelog_history; DROP TABLE changelog_state;
                 ALTER TABLE managed_packages DROP COLUMN identifier;
+                ALTER TABLE metadata_http_cache DROP COLUMN final_url;
                 DELETE FROM schema_migrations WHERE version > 15;
                 """)
         }

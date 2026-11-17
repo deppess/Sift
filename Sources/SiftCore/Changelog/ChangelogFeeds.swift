@@ -5,14 +5,14 @@ import Foundation
 enum ChangelogFeeds {
     /// Feeds a page advertises with `<link rel="alternate">`.
     static func advertisedFeeds(in html: String, base: URL) -> [URL] {
-        html.matches(of: #/(?is)<link\b[^>]*>/#).compactMap { match -> URL? in
+        let linkBase = HTMLMarkdown.linkBase(in: html, page: base)
+        return html.matches(of: #/(?is)<link\b[^>]*>/#).compactMap { match -> URL? in
             let tag = String(match.0)
             guard tag.range(of: #"rel\s*=\s*["']?alternate"#, options: [.regularExpression, .caseInsensitive]) != nil,
                 tag.range(of: #"(rss|atom)\+xml"#, options: [.regularExpression, .caseInsensitive]) != nil,
                 let href = tag.firstMatch(of: #/(?i)href\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/#)
             else { return nil }
-            let value = HTMLText.decodeEntities(String(href.1 ?? href.2 ?? href.3 ?? ""))
-            return URL(string: value, relativeTo: base)?.absoluteURL
+            return HTMLMarkdown.resolvedLink(String(href.1 ?? href.2 ?? href.3 ?? ""), base: linkBase)
         }
     }
 
@@ -40,11 +40,11 @@ enum ChangelogFeeds {
     /// Feed posts as a log by day, for a feed whose posts aren't versioned: each day's posts
     /// under their titles, newest day first. Most posts need a date.
     static func datedEntries(_ items: [ChangelogEntry], limit: Int = 100) -> [ChangelogEntry] {
-        let datedItems = items.filter { $0.date != nil }
+        let datedItems = items.compactMap { item in item.date.map { (item, $0) } }
         guard datedItems.count >= 3, datedItems.count * 5 >= items.count * 4 else { return [] }
         var days: [(String, [ChangelogEntry])] = []
-        for item in datedItems.sorted(by: { $0.date! > $1.date! }) {
-            let day = ChangelogDocument.dayVersion(item.date!)
+        for (item, date) in datedItems.sorted(by: { $0.1 > $1.1 }) {
+            let day = ChangelogDocument.dayVersion(date)
             if let index = days.firstIndex(where: { $0.0 == day }) { days[index].1.append(item) } else if days.count < limit { days.append((day, [item])) }
         }
         return days.map { day, posts in
@@ -149,7 +149,8 @@ enum ChangelogFeeds {
     static func isStaticDocument(_ html: String) -> Bool {
         if html.allSatisfy(\.isWhitespace) { return true }
         let lower = html.lowercased()
-        guard !lower.contains("<script"), !lower.contains("http-equiv=\"refresh\""), !lower.contains("http-equiv='refresh'"), !lower.contains("http-equiv=refresh")
+        guard !lower.contains("<script"), !lower.contains("http-equiv=\"refresh\""), !lower.contains("http-equiv='refresh'"),
+            !lower.contains("http-equiv=refresh")
         else { return false }
         return HTMLMarkdown.convert(html).filter { !$0.isWhitespace }.count >= 200
     }
