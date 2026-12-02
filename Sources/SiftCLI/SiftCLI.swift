@@ -25,7 +25,7 @@ public enum SiftCLI {
         do {
             let invocation = try Invocation(arguments: arguments)
             if invocation.help {
-                print(Invocation.usage)
+                print(Invocation.helpText)
                 return EXIT_SUCCESS
             }
             if invocation.version {
@@ -379,7 +379,7 @@ public enum SiftCLI {
     }
 
     private static func writeError(_ message: String, usage: Bool = false) {
-        let suffix = usage ? "\n\(Invocation.usage)" : ""
+        let suffix = usage ? "\nTry 'sift --help' for usage." : ""
         FileHandle.standardError.write(Data("sift: \(message.terminalInline)\(suffix)\n".utf8))
     }
 }
@@ -396,8 +396,41 @@ struct Invocation {
             complete(String, String)
     }
 
-    static let usage =
-        "Usage: sift [refresh|fetch|apps [name]|updates|log [name]|changelog <name>|show <name>|completions <fish|bash|zsh>] [--version] [--json] [--all] [--full] [--fetch] [--since <30d|2w|12h|YYYY-MM-DD>] [--no-color] [--update-homebrew|--no-update-homebrew] [--database <path>]"
+    static let helpText = """
+        Sift tracks installed apps, packages, updates, and release notes.
+
+        Usage: sift [command] [options]
+
+        Commands:
+          (none)                 Show the dashboard
+          refresh                Update the local software inventory
+          fetch                  Fetch changelogs for the cached inventory
+          apps [name]            List apps or show a matching app
+          updates                List available updates
+          log [name]             Show update history
+          show <name>            Show details for an app or package
+          changelog <name>       Show release notes for an app or package
+          completions <shell>    Generate fish, bash, or zsh completions
+
+        Options:
+          --json                 Output JSON
+          --all                  Include hidden or secondary items
+          --full                 Show complete details or release notes
+          --fetch                Refresh release notes for changelog
+          --since <value>        Filter log by 30d, 2w, 12h, or YYYY-MM-DD
+          --update-homebrew      Update Homebrew during refresh
+          --no-update-homebrew   Skip Homebrew update during refresh
+          --database <path>      Use a different cache database
+          --no-color             Disable terminal colors
+          -h, --help             Show this help
+          --version              Show the version
+
+        Examples:
+          sift refresh
+          sift updates
+          sift log --since 2w
+          sift changelog "Firefox" --fetch
+        """
 
     let command: Command
     let json: Bool

@@ -28,13 +28,25 @@ final class SiftIntegrationTests: XCTestCase {
         let database = root.appending(path: "unused.sqlite3")
         let help = try Self.run(executable: executable, ["--help", "--database", database.path])
         XCTAssertEqual(help.status, 0)
-        XCTAssertEqual(
-            help.stdout,
-            "Usage: sift [refresh|fetch|apps [name]|updates|log [name]|changelog <name>|show <name>|completions <fish|bash|zsh>] [--version] [--json] [--all] [--full] [--fetch] [--since <30d|2w|12h|YYYY-MM-DD>] [--no-color] [--update-homebrew|--no-update-homebrew] [--database <path>]\n"
-        )
+        XCTAssertTrue(help.stdout.contains("Usage: sift [command] [options]\n"))
+        XCTAssertTrue(help.stdout.contains("Commands:\n"))
+        XCTAssertTrue(help.stdout.contains("Options:\n"))
+        XCTAssertTrue(help.stdout.contains("Examples:\n"))
         XCTAssertEqual(help.stderr, "")
         XCTAssertFalse(FileManager.default.fileExists(atPath: database.path))
+        let shortHelp = try Self.run(executable: executable, ["-h", "--database", database.path])
+        XCTAssertEqual(shortHelp.status, 0)
+        XCTAssertEqual(shortHelp.stdout, help.stdout)
+        XCTAssertEqual(shortHelp.stderr, "")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: database.path))
+    }
 
+    func testUsageErrorPointsToHelpWithoutPrintingFullHelp() throws {
+        let result = try Self.run(executable: executable, ["refresh", "refresh"])
+        XCTAssertEqual(result.status, 2)
+        XCTAssertEqual(result.stdout, "")
+        XCTAssertEqual(result.stderr, "sift: Only one command may be specified.\nTry 'sift --help' for usage.\n")
+        XCTAssertFalse(result.stderr.contains("Commands:"))
     }
 
     func testCompletionsAreGeneratedWithoutDatabaseAccess() throws {
@@ -85,7 +97,7 @@ final class SiftIntegrationTests: XCTestCase {
             let result = try Self.run(executable: executable, arguments + ["--database", database.path])
             XCTAssertEqual(result.status, 2)
             XCTAssertEqual(result.stdout, "")
-            XCTAssertTrue(result.stderr.contains("Usage: sift"))
+            XCTAssertTrue(result.stderr.contains("Try 'sift --help' for usage."))
             XCTAssertFalse(FileManager.default.fileExists(atPath: database.path))
         }
     }

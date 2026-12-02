@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Make `sift -h` and `sift --help` scannable, with commands, options, and examples; argument errors now point to help instead of printing a long usage line.
+
 ## 1.0.5 - 2026-11-17
 
 ### Refresh and local experience

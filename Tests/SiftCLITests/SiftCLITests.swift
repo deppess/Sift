@@ -30,8 +30,20 @@ final class SiftCLITests: XCTestCase {
     func testEmptyCompletionPrefixMatchesCatalogCandidates() {
         XCTAssertTrue("ffmpeg".localizedCaseInsensitiveHasPrefix(""))
     }
-    func testHelpSucceeds() {
-        XCTAssertEqual(SiftCLI.run(arguments: ["--help"]), EXIT_SUCCESS)
+    func testHelpIsScannableAndShortAndLongFlagsAgree() {
+        let (longStatus, longHelp) = captureStdout { SiftCLI.run(arguments: ["--help"]) }
+        let (shortStatus, shortHelp) = captureStdout { SiftCLI.run(arguments: ["-h"]) }
+        XCTAssertEqual(longStatus, EXIT_SUCCESS)
+        XCTAssertEqual(shortStatus, EXIT_SUCCESS)
+        XCTAssertEqual(shortHelp, longHelp)
+        XCTAssertEqual(longHelp, Invocation.helpText + "\n")
+        for section in ["Usage: sift [command] [options]", "Commands:", "Options:", "Examples:"] {
+            XCTAssertTrue(longHelp.contains(section))
+        }
+        XCTAssertTrue(longHelp.contains("  fetch "))
+        XCTAssertTrue(longHelp.contains("  --since <value>"))
+        XCTAssertTrue(longHelp.contains("  -h, --help"))
+        XCTAssertFalse(longHelp.contains("refresh|fetch|apps"))
     }
 
     func testVersionSucceeds() {
