@@ -4,6 +4,15 @@
 
 - Make `sift -h` and `sift --help` scannable, with commands, options, and examples; argument errors now point to help instead of printing a long usage line.
 
+### Speed and memory
+
+- Keep Sift's own memory under 100 MB at any time: a first `sift fetch` peaked at about 300 MB and now stays near 45 MB, and `sift refresh` near 55 MB.
+- Fetch changelogs faster and with less than half the CPU: version and link checks skip their patterns where they can't match, and a package index's sitemaps are no longer searched or their pages rendered for other products' changelogs.
+- Reuse a changelog past six hours while the installed and available versions are the ones it was fetched for, up to a week; a new version still fetches it again.
+- Reuse pages rendered in WebKit for six hours, render at most two at once, and skip their images, media, and fonts.
+- Store cached responses compressed, drop GitHub responses cached under an earlier token, and let a new cache shrink as it prunes.
+- Stop waiting on a host that has stopped answering: after two timeouts its remaining requests in the run fail at once.
+
 ## 1.0.5 - 2026-11-17
 
 ### Refresh and local experience

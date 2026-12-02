@@ -186,7 +186,7 @@ extension ChangelogResolver {
     private func renderedEntries(_ url: URL) -> [ChangelogEntry] {
         guard let renderer else { return [] }
         if client.debug { MetadataHTTPClient.trace("rendering \(url.absoluteString) in WebKit") }
-        guard let html = renderer(url) else {
+        guard let html = client.rendered(url, render: { renderer(url) }) else {
             if client.debug { MetadataHTTPClient.trace("rendering \(url.absoluteString) failed") }
             return []
         }
@@ -247,17 +247,36 @@ extension ChangelogResolver {
             while let map = queue.first, fetched < 6 {
                 queue.removeFirst()
                 fetched += 1
-                guard let sitemap = try? fetchPage(map, resource: .changelogPage),
-                    sitemap.url.host.flatMap(HomebrewCaskCatalog.vendorDomain) == domain
+                // A registry's sitemaps run to megabytes each; one is held at a time.
+                guard let sitemap = autoreleasepool(invoking: { try? client.fetch(map, resource: .changelogPage) }),
+                    sitemap.finalURL.host.flatMap(HomebrewCaskCatalog.vendorDomain) == domain
                 else { continue }
-                for match in sitemap.text.matches(of: #/<loc>\s*([^<\s]+)\s*</loc>/#) {
-                    guard let url = Self.sitemapURL(String(match.1), relativeTo: sitemap.url, domain: domain) else { continue }
+                var listed = 0
+                var found: [URL] = []
+                Self.forEachSitemapLocation(in: sitemap.body) { location in
+                    listed += 1
+                    // Most listed pages are neither a sitemap nor a changelog; only those that
+                    // could be (or are percent-encoded, so can't be told yet) become URLs.
+                    let lowered = location.lowercased()
+                    guard lowered.containsBytes(".xml") || lowered.containsBytes("%") || Self.changelogPathWords.contains(where: lowered.containsBytes),
+                        let url = Self.sitemapURL(location, relativeTo: sitemap.finalURL, domain: domain)
+                    else { return }
                     if url.pathExtension.lowercased() == "xml" {
                         if Self.sitemapLooksRelevant(url) { queue.append(url) }
                     } else if Self.looksLikeChangelogURL(url) {
-                        candidates.append(url)
+                        found.append(url)
                     }
                 }
+                // A sitemap of thousands of pages is a catalog's (a package index, a store), whose
+                // changelog pages are other products'; only those naming this one count.
+                if listed > Self.catalogSitemapSize {
+                    let words = Self.nameWords(name)
+                    found.removeAll { url in !words.contains(where: url.path.lowercased().contains) }
+                }
+                candidates += found
+                // The site's other sitemaps list more of the same catalog (pkg.go.dev's run to
+                // five megabytes each); they aren't downloaded.
+                if listed > Self.catalogSitemapSize { break }
             }
         }
         var guesses: Set<String> = []
@@ -283,6 +302,35 @@ extension ChangelogResolver {
             guard let body = try? client.fetch(url, resource: .changelogPage).body else { return false }
             return bodies.insert(body).inserted
         }
+    }
+
+    /// More pages than a product's own site lists.
+    static let catalogSitemapSize = 5_000
+
+    /// Each `<loc>` value of a sitemap, scanned in its bytes: a registry's sitemap lists tens of
+    /// thousands of pages in megabytes, which neither a match per page nor a copy as text needs.
+    static func forEachSitemapLocation(in data: Data, _ body: (String) -> Void) {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            let bytes = raw.bindMemory(to: UInt8.self)
+            let isSpace = { (byte: UInt8) in byte == 0x20 || byte == 0x0A || byte == 0x0D || byte == 0x09 }
+            var offset = 0
+            while offset < raw.count, let open = memmem(base + offset, raw.count - offset, "<loc>", 5) {
+                var start = base.distance(to: open) + 5
+                guard let close = memmem(base + start, raw.count - start, "</loc>", 6) else { return }
+                var end = base.distance(to: close)
+                offset = end + 6
+                while start < end, isSpace(bytes[start]) { start += 1 }
+                while end > start, isSpace(bytes[end - 1]) { end -= 1 }
+                let value = UnsafeRawBufferPointer(rebasing: raw[start..<end])
+                if !value.isEmpty, !value.contains(where: { isSpace($0) || $0 == UInt8(ascii: "<") }) { body(String(decoding: value, as: UTF8.self)) }
+            }
+        }
+    }
+
+    /// The words of a product's name that are long enough to look for in a path.
+    static func nameWords(_ name: String) -> [String] {
+        name.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init).filter { $0.count >= 3 }
     }
 
     private static func sitemapURL(_ value: String, relativeTo base: URL, domain: String) -> URL? {
@@ -317,7 +365,7 @@ extension ChangelogResolver {
             score += 15
         }
         // The product's own words in the path: "desktop" for docker-desktop.
-        let words = name.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init).filter { $0.count >= 3 }
+        let words = nameWords(name)
         score += words.filter { path.contains($0) }.count * 15
         if ["mac", "macos", "osx"].contains(where: { segments.contains($0) }) { score += 10 }
         // What an installed package is, as opposed to a vendor's hosted services: ngrok's agent
@@ -391,11 +439,14 @@ extension ChangelogResolver {
     private static let genericChangelogWords: Set<String> = ["changes", "history", "news", "updates"]
     private static let downloadExtensions: Set<String> = ["zip", "dmg", "pkg", "gz", "bz2", "xz", "tgz", "exe", "msi", "deb", "rpm", "appimage", "7z"]
 
+    /// `changelogWords` as a URL path writes them, spaces hyphenated or dropped. A sitemap can list
+    /// thousands of pages, so these are spelled out once rather than per URL.
+    private static let changelogPathWords = Array(
+        Set(changelogWords.flatMap { [$0.replacingOccurrences(of: " ", with: "-"), $0.replacingOccurrences(of: " ", with: "")] }))
+
     static func looksLikeChangelogURL(_ url: URL) -> Bool {
         let path = url.path.lowercased()
-        return changelogWords.contains {
-            path.contains($0.replacingOccurrences(of: " ", with: "-")) || path.contains($0.replacingOccurrences(of: " ", with: ""))
-        }
+        return changelogPathWords.contains(where: path.containsBytes)
     }
 
     /// Links on the page that read like its changelog, same site (or its GitHub) first.

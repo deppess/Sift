@@ -378,6 +378,37 @@ public enum SiftCLI {
             prefix: prefix, kind: kind, fullName: fullName, installedVersion: installedVersion, availableVersion: availableVersion)
     }
 
+    /// Commands that download and parse (refresh, fetch, changelog, a page render) run with the
+    /// allocator's large-block cache off. With it on, every freed block of more than a few hundred
+    /// kilobytes (a downloaded page, its text, each rewrite of it) stays counted in the process's
+    /// memory, and a fetch reached several hundred megabytes; with it off, the same work stays
+    /// under a hundred and takes no longer. The setting is read when the process starts, so
+    /// Sift starts again once with it. A value the user set is kept, and commands that only
+    /// read the cache start as they are.
+    public static func relaunchWithLeanAllocatorIfNeeded() {
+        let variable = "MallocLargeCache"
+        let heavy: Set<String> = ["refresh", "fetch", "changelog", "__render", "__benchmark", "__sweep"]
+        guard getenv(variable) == nil, CommandLine.arguments.dropFirst().contains(where: heavy.contains) else { return }
+        var size = UInt32(PATH_MAX)
+        var path = [CChar](repeating: 0, count: Int(size))
+        guard _NSGetExecutablePath(&path, &size) == 0 else { return }
+        setenv(variable, "0", 1)
+        execv(path, CommandLine.unsafeArgv)
+        // Only reached when the relaunch failed: carry on in this process.
+        unsetenv(variable)
+    }
+
+    /// With `SIFT_DEBUG` set, the process's peak memory (as Activity Monitor counts it) and the
+    /// largest any of its child processes reached.
+    public static func tracePeakMemory() {
+        guard let debug = ProcessInfo.processInfo.environment["SIFT_DEBUG"], !debug.isEmpty, debug != "0" else { return }
+        var children = rusage()
+        getrusage(RUSAGE_CHILDREN, &children)
+        let footprint = MemoryUsage.footprint().map { MemoryUsage.megabytes($0.peak) } ?? "unknown"
+        let childPeak = MemoryUsage.megabytes(UInt64(children.ru_maxrss))
+        FileHandle.standardError.write(Data("sift: peak memory \(footprint), child processes \(childPeak)\n".utf8))
+    }
+
     private static func writeError(_ message: String, usage: Bool = false) {
         let suffix = usage ? "\nTry 'sift --help' for usage." : ""
         FileHandle.standardError.write(Data("sift: \(message.terminalInline)\(suffix)\n".utf8))

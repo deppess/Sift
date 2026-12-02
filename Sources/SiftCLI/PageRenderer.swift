@@ -30,6 +30,7 @@ final class PageRenderer: NSObject, WKNavigationDelegate {
         configuration.websiteDataStore = .nonPersistent()
         configuration.mediaTypesRequiringUserActionForPlayback = .all
         configuration.applicationNameForUserAgent = "sift/\(SiftVersion.current)"
+        if let rules = blockingRules(until: Date().addingTimeInterval(5)) { configuration.userContentController.add(rules) }
         let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 1280, height: 2000), configuration: configuration)
         view.navigationDelegate = self
         if url.host == "sift-render-selftest.invalid" {
@@ -56,6 +57,26 @@ final class PageRenderer: NSObject, WKNavigationDelegate {
             while Date() < pause { RunLoop.main.run(mode: .default, before: pause) }
         }
         return evaluate("document.documentElement.outerHTML", in: view, until: deadline) as? String
+    }
+
+    /// Only the page's text is read, so its images, video, and fonts aren't loaded: they are most
+    /// of what a page downloads and of what WebKit's content process holds.
+    private func blockingRules(until deadline: Date) -> WKContentRuleList? {
+        let rules = #"[{"trigger":{"url-filter":".*","resource-type":["image","media","font"]},"action":{"type":"block"}}]"#
+        // Compiled in a folder of this run's own: the default store would keep it in ~/Library.
+        let folder = FileManager.default.temporaryDirectory.appending(path: "sift-render-\(ProcessInfo.processInfo.processIdentifier)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        guard (try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)) != nil,
+            let store = WKContentRuleListStore(url: folder)
+        else { return nil }
+        var compiled: WKContentRuleList?
+        var done = false
+        store.compileContentRuleList(forIdentifier: "sift-text-only", encodedContentRuleList: rules) { list, _ in
+            compiled = list
+            done = true
+        }
+        while !done, Date() < deadline { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01)) }
+        return compiled
     }
 
     private func evaluate(_ script: String, in view: WKWebView, until deadline: Date) -> Any? {
@@ -95,7 +116,9 @@ final class PageRenderer: NSObject, WKNavigationDelegate {
 
 /// Each render is a WebKit process of its own; pages read together (several changelogs during
 /// fetch, a feed's linked pages) share a few at a time.
-private let renderSlots = DispatchSemaphore(value: 4)
+/// Two at most: each brings up WebKit's content, GPU, and networking processes, a few hundred
+/// megabytes in all.
+private let renderSlots = DispatchSemaphore(value: 2)
 
 /// Renders a page through `sift __render` in a child process, for the changelog resolver.
 func renderPage(_ url: URL) -> String? { renderPage(url, cancelled: nil) }

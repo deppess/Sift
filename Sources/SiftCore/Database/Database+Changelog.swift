@@ -136,13 +136,16 @@ extension Database {
                     ))
             }
         }
-        return rows.sorted { left, right in
-            // A year-numbered version ("2024.2.2") against a plain one ("26.1.7") is ordered by date.
-            func yearNumbered(_ version: String) -> Bool { (Int(version.prefix { $0.isNumber }) ?? 0) >= 1990 }
-            if let a = left.entry.date, let b = right.entry.date, a != b, yearNumbered(left.entry.version) != yearNumbered(right.entry.version) { return a > b }
-            if let a = ChangelogVersion.token(in: left.entry.version), let b = ChangelogVersion.token(in: right.entry.version), a == left.entry.version,
-                b == right.entry.version
-            {
+        // A year-numbered version ("2024.2.2") against a plain one ("26.1.7") is ordered by date.
+        func yearNumbered(_ version: String) -> Bool { (Int(version.prefix { $0.isNumber }) ?? 0) >= 1990 }
+        // Worked out once per entry rather than in every comparison of the sort.
+        let keyed = rows.map { row in
+            (row, plain: ChangelogVersion.token(in: row.entry.version).flatMap { $0 == row.entry.version ? $0 : nil }, year: yearNumbered(row.entry.version))
+        }
+        return keyed.sorted { leftKey, rightKey in
+            let (left, right) = (leftKey.0, rightKey.0)
+            if let a = left.entry.date, let b = right.entry.date, a != b, leftKey.year != rightKey.year { return a > b }
+            if let a = leftKey.plain, let b = rightKey.plain {
                 let order = SparkleVersion.compare(a, b)
                 if order != .orderedSame { return order == .orderedDescending }
             }
@@ -153,7 +156,7 @@ extension Database {
             case (nil, _?): return false
             default: return left.firstSeen > right.firstSeen
             }
-        }.map(\.entry)
+        }.map(\.0.entry)
     }
 
     /// The source URL Homebrew recorded for a formula or cask.

@@ -12,6 +12,10 @@ public enum ChangelogOutcome: Sendable {
 public struct ChangelogService: Sendable {
     /// How long a fetched changelog is reused before asking its source again.
     public static let maxAge: TimeInterval = 6 * 60 * 60
+    /// How long it is reused while the installed and available versions it was fetched for are
+    /// still the ones on the system: the notes for them are already there, and a new version
+    /// changes them and fetches again.
+    public static let unchangedMaxAge: TimeInterval = 7 * 24 * 60 * 60
     /// How long "nothing found" stands before looking again.
     public static let missMaxAge: TimeInterval = 24 * 60 * 60
     /// Changelog resolution can render pages and write the shared SQLite cache. Keep fetch
@@ -60,6 +64,7 @@ public struct ChangelogService: Sendable {
         if !refetch, let state {
             let age = now.timeIntervalSince(state.fetchedAt)
             if let cached, age >= 0, age < Self.maxAge, covers(cached, item) || age < 60 * 60 { return .changelog(cached) }
+            if let cached, isCurrent(state, cached, item, now: now) { return .changelog(cached) }
             if state.status == "unavailable", cached == nil, age >= 0, age < Self.missMaxAge {
                 return .unavailable(name: item.name, tried: Self.tried(state.detail))
             }
@@ -135,13 +140,15 @@ public struct ChangelogService: Sendable {
         var due: [CatalogItem] = []
         for item in items where item.updateAvailable || recent.contains(String(item.selector.prefix { $0 != "@" })) {
             if cancelled() { break }
-            if let state = try database.changelogState(selector: item.selector),
-                case let age = now.timeIntervalSince(state.fetchedAt), age >= 0,
-                age < (state.status == "unavailable" ? Self.missMaxAge : Self.maxAge)
-            {
-                guard state.status == "resolved" else { continue }
-                if state.checkedVersions == Self.checkedVersions(for: item) { continue }
-                if let cached = try Self.cached(for: item, state: state, database: database), covers(cached, item) { continue }
+            if let state = try database.changelogState(selector: item.selector) {
+                let age = now.timeIntervalSince(state.fetchedAt)
+                if age >= 0, age < (state.status == "unavailable" ? Self.missMaxAge : Self.maxAge) {
+                    guard state.status == "resolved" else { continue }
+                    if state.checkedVersions == Self.checkedVersions(for: item) { continue }
+                    if let cached = try Self.cached(for: item, state: state, database: database), covers(cached, item) { continue }
+                } else if let cached = try Self.cached(for: item, state: state, database: database), isCurrent(state, cached, item, now: now) {
+                    continue
+                }
             }
             due.append(item)
         }
@@ -160,7 +167,18 @@ public struct ChangelogService: Sendable {
                 value += 1
                 return value - 1
             }) {
-                _ = try? changelog(for: dueItems[index], refetch: true, now: now)
+                // Each worker runs every item it takes inside one concurrentPerform iteration, so
+                // Foundation's autoreleased objects would otherwise pile up until the whole run ends.
+                let started = Date()
+                autoreleasepool { _ = try? changelog(for: dueItems[index], refetch: true, now: now) }
+                // The allocator keeps freed pages for reuse, and they count toward the process's
+                // memory until handed back; one large changelog shouldn't set the level for the rest.
+                malloc_zone_pressure_relief(nil, 0)
+                if resolver.client.debug, let memory = MemoryUsage.footprint() {
+                    MetadataHTTPClient.trace(
+                        "\(dueItems[index].selector) took \(String(format: "%.1f", Date().timeIntervalSince(started))) s; memory \(MemoryUsage.megabytes(memory.current)), peak \(MemoryUsage.megabytes(memory.peak))"
+                    )
+                }
                 let done = counter.withLock { value -> Int in
                     value += 1; return value
                 }
@@ -188,6 +206,14 @@ public struct ChangelogService: Sendable {
         else { return nil }
         let name = String(match.1)
         return try database.catalogItems(includeAll: true).first { $0.kind == .nativeApp && $0.name == name && $0.selector != item.selector }
+    }
+
+    /// Whether a successful lookup is still good past `maxAge`: it was made for the versions
+    /// installed and available now, has the newest of them, and is under `unchangedMaxAge` old.
+    private func isCurrent(_ state: Database.ChangelogState, _ cached: Changelog, _ item: CatalogItem, now: Date) -> Bool {
+        let age = now.timeIntervalSince(state.fetchedAt)
+        return state.status == "resolved" && age >= 0 && age < Self.unchangedMaxAge && state.checkedVersions == Self.checkedVersions(for: item)
+            && covers(cached, item)
     }
 
     /// Whether a cached changelog already has an entry for the newest version known.

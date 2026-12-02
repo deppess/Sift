@@ -232,7 +232,12 @@ public final class Database: @unchecked Sendable {
             // blocking on this connection's writes at all, instead of the default rollback-journal
             // mode where a writer holding the lock blocks every reader outright. This is a
             // database-level setting persisted in the file itself, so it only needs to be set here.
+            // Chosen while the file is new: neither creating a table nor switching to WAL allows
+            // it afterwards (see reclaimFreeSpaceLocked).
+            if try scalarInt("SELECT COUNT(*) FROM sqlite_schema;") == 0 { try execute("PRAGMA auto_vacuum = INCREMENTAL;") }
             try execute("PRAGMA journal_mode = WAL;")
+            // A large write (a first fetch, a vacuum) shouldn't leave the log at its size.
+            try execute("PRAGMA journal_size_limit = 4194304;")
             // Leave -wal/-shm in place when this connection closes, so the next read-only open
             // doesn't have to recreate them (see readOnly(url:)).
             var persist: Int32 = 1
@@ -294,6 +299,9 @@ public final class Database: @unchecked Sendable {
             try? execute("ROLLBACK;")
             throw error
         }
+        // Outside the transaction: vacuuming can't run in one. A failure (another process
+        // reading) only leaves the space for the next refresh.
+        try? reclaimFreeSpaceLocked()
         let targetCounts = resolutionCounts(input.targetResults.values)
         let noteCounts = resolutionCounts(input.releaseNoteResults.values)
         return RefreshSummary(
@@ -325,6 +333,15 @@ public final class Database: @unchecked Sendable {
         try run("DELETE FROM metadata_http_cache WHERE validated_at < ?;", bindings: [.double(now.addingTimeInterval(-30 * day).timeIntervalSince1970)])
         try run("DELETE FROM release_notes WHERE fetched_at < ?;", bindings: [.double(now.addingTimeInterval(-90 * day).timeIntervalSince1970)])
         try run("DELETE FROM homebrew_release_notes WHERE fetched_at < ?;", bindings: [.double(now.addingTimeInterval(-90 * day).timeIntervalSince1970)])
+    }
+
+    /// Hands pages that pruning freed back to the file system, so the file shrinks with its
+    /// contents. An older cache can't do this without being rewritten (VACUUM), which needs
+    /// about twice its size in memory; it reuses its free pages instead, so it stops growing.
+    func reclaimFreeSpaceLocked() throws {
+        guard try scalarInt("PRAGMA auto_vacuum;") == 2, try scalarInt("PRAGMA freelist_count;") > 0 else { return }
+        try execute("PRAGMA incremental_vacuum;")
+        try execute("PRAGMA wal_checkpoint(TRUNCATE);")
     }
 
     func updateProviderState(provider: String, attemptAt: Date, successAt: Date?, status: RefreshStatus) throws {

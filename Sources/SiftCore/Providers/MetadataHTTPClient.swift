@@ -102,7 +102,12 @@ public final class MetadataHTTPClient: @unchecked Sendable {
     /// Addresses that timed out or couldn't connect this run: asking again (a read-ahead, then
     /// the reader) would only wait again, so the same error answers at once.
     private let failures = Mutex<[String: MetadataHTTPError]>([:])
+    /// Hosts that stopped answering this run, and how often. MacPorts' fallback asks one host
+    /// for 150 ports: when it is down, each request would wait out its whole timeout.
+    private let stalledHosts = Mutex<[String: (count: Int, failure: MetadataHTTPError)]>([:])
+    private static let stalledHostLimit = 2
     private let cancellation = Mutex(false)
+    private let prunedOtherCredentials = Mutex(false)
 
     public init(
         database: Database, configuration: URLSessionConfiguration = .ephemeral, environment: [String: String] = ProcessInfo.processInfo.environment,
@@ -112,6 +117,11 @@ public final class MetadataHTTPClient: @unchecked Sendable {
         self.environment = environment
         self.now = now
         delegate = MetadataHTTPSessionDelegate()
+        // Responses are cached in the database; URLSession's own in-memory copy of each would
+        // only add to the process's memory.
+        let configuration = configuration.copy() as? URLSessionConfiguration ?? configuration
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
     }
 
@@ -131,11 +141,38 @@ public final class MetadataHTTPClient: @unchecked Sendable {
         }
     }
 
+    /// Makes sure the response is cached and current, without decoding a cached body nobody reads
+    /// yet. Failures aren't reported; the reader meets them again.
+    public func prefetch(_ url: URL, resource: MetadataResource) {
+        _ = try? exchange(url, policy: policy(for: resource, url: url))
+    }
+
+    /// A page as WebKit rendered it, reused like a download for six hours: a render takes
+    /// seconds and brings up WebKit's processes, a few hundred megabytes in all. A failed render
+    /// isn't kept, so the next lookup tries again.
+    public func rendered(_ url: URL, render: () -> String?) -> String? {
+        let kind = "rendered-page-v1"
+        let cached = try? database.cachedMetadataResponse(url: url.absoluteString, resourceKind: kind)
+        if let cached, let body = cached.body, offline || (0..<Self.renderMaxAge).contains(now().timeIntervalSince(cached.validatedAt)) {
+            return Self.decoded(body, limit: Self.derivedValueLimit).map { String(decoding: $0, as: UTF8.self) }
+        }
+        guard !offline, !isCancelled, let html = render() else { return nil }
+        try? database.storeMetadataResponse(
+            url: url.absoluteString, resourceKind: kind, statusCode: 200, body: Self.encoded(Data(html.utf8)), etag: nil, lastModified: nil,
+            validatedAt: now())
+        return html
+    }
+
+    private static let renderMaxAge: TimeInterval = 6 * 60 * 60
+
     /// Whether GitHub requests carry a token (and so have 5,000 requests an hour, not 60).
     var hasGitHubToken: Bool { githubToken() != nil }
 
     /// `SIFT_DEBUG=1` traces every metadata request and changelog decision to standard error.
     var debug: Bool { environment["SIFT_DEBUG"].map { !$0.isEmpty && $0 != "0" } ?? false }
+    /// `SIFT_OFFLINE=1` answers every request from the cache, however old, and fails the rest at
+    /// once: a repeatable run for measuring Sift itself rather than the network.
+    var offline: Bool { environment["SIFT_OFFLINE"].map { !$0.isEmpty && $0 != "0" } ?? false }
 
     /// Only used by an explicitly interrupted `sift fetch`. A cancelled client is never reused;
     /// pending URLSession tasks complete with cancellation instead of waiting for their timeouts.
@@ -162,41 +199,70 @@ public final class MetadataHTTPClient: @unchecked Sendable {
         let derivedKind = "\(policy.cacheKey)-derived-\(name)"
         // The response a saved value was derived from: its ETag, or the download itself when the
         // server sends none.
-        func sourceKey(_ cached: CachedMetadataResponse) -> String { cached.etag ?? "validated:\(cached.validatedAt.timeIntervalSince1970)" }
+        func sourceKey(_ cached: CachedMetadataResponse) -> String {
+            cached.etag ?? cached.lastModified.map { "last-modified:\($0)" } ?? "validated:\(cached.validatedAt.timeIntervalSince1970)"
+        }
         // JSON decodes about twice as fast as a property list here.
         func saved(for source: String?) -> Value? {
             guard let source, let saved = try? database.cachedMetadataResponse(url: url.absoluteString, resourceKind: derivedKind), saved.etag == source,
-                let compressed = saved.body, let data = try? (compressed as NSData).decompressed(using: .lzfse) as Data
+                let stored = saved.body, let data = Self.decoded(stored, limit: Self.derivedValueLimit)
             else { return nil }
             return try? JSONDecoder().decode(Value.self, from: data)
         }
         // While the cached response is fresh its body isn't needed at all: the saved value answers
         // without decompressing it (the cask catalog is 19 MB).
-        if let cached = try database.cachedMetadataResponse(url: url.absoluteString, resourceKind: policy.cacheKey), cached.statusCode == 200,
-            case let age = now().timeIntervalSince(cached.validatedAt), age >= 0, age < policy.maxAge,
+        if let cached = try database.cachedMetadataResponse(url: url.absoluteString, resourceKind: policy.cacheKey, includeBody: false),
+            cached.statusCode == 200, case let age = now().timeIntervalSince(cached.validatedAt), age >= 0, age < policy.maxAge,
             let value = saved(for: sourceKey(cached))
         {
             return value
         }
-        let body = try perform(url, policy: policy).body
-        let source = (try? database.cachedMetadataResponse(url: url.absoluteString, resourceKind: policy.cacheKey)).flatMap { $0 }.map(sourceKey)
+        // Nor is it after the server confirms it unchanged (HTTP 304).
+        let exchange = try self.exchange(url, policy: policy)
+        let source = (try? database.cachedMetadataResponse(url: url.absoluteString, resourceKind: policy.cacheKey, includeBody: false)).flatMap { $0 }
+            .map(sourceKey)
         if let value = saved(for: source) { return value }
-        let value = try derive(body)
-        if let source, let data = try? JSONEncoder().encode(value), let compressed = try? (data as NSData).compressed(using: .lzfse) as Data {
+        let value = try derive(body(of: exchange, url: url, policy: policy).body)
+        if let source, let data = try? JSONEncoder().encode(value) {
             try? database.storeMetadataResponse(
-                url: url.absoluteString, resourceKind: derivedKind, statusCode: 200, body: compressed, etag: source, lastModified: nil, validatedAt: now())
+                url: url.absoluteString, resourceKind: derivedKind, statusCode: 200, body: Self.encoded(data), etag: source, lastModified: nil,
+                validatedAt: now())
         }
         return value
     }
 
     private func perform(_ url: URL, policy: MetadataHTTPPolicy, body: Data? = nil) throws -> MetadataHTTPResponse {
+        try self.body(of: exchange(url, policy: policy, body: body), url: url, policy: policy, requestBody: body)
+    }
+
+    /// A response either downloaded now, or still in the cache (fresh, or confirmed unchanged by
+    /// the server) with its stored body not yet decoded.
+    private enum Exchange {
+        case downloaded(MetadataHTTPResponse)
+        case cached(CachedMetadataResponse, finalURL: URL)
+    }
+
+    private func body(of exchange: Exchange, url: URL, policy: MetadataHTTPPolicy, requestBody: Data? = nil) throws -> MetadataHTTPResponse {
+        switch exchange {
+        case let .downloaded(response): return response
+        case let .cached(cached, finalURL):
+            if let body = decodedBody(cached, policy: policy) { return MetadataHTTPResponse(body: body, finalURL: finalURL) }
+            // A stored body that no longer decodes is asked for again, without the cache.
+            guard case let .downloaded(response) = try self.exchange(url, policy: policy, body: requestBody, usingCache: false) else {
+                throw MetadataHTTPError.invalidResponse
+            }
+            return response
+        }
+    }
+
+    private func exchange(_ url: URL, policy: MetadataHTTPPolicy, body: Data? = nil, usingCache: Bool = true) throws -> Exchange {
         guard !isCancelled else { throw MetadataHTTPError.cancelled }
         // One URL answers many queries when they're posted: each body is a cache entry of its own.
         let key = body.map { url.absoluteString + "#" + fingerprint($0) } ?? url.absoluteString
         guard isAllowedMetadataURL(url, policy: policy) else { throw MetadataHTTPError.unsupportedURL }
         let deadline = DispatchTime.now() + policy.outerTimeout
         let timestamp = now()
-        let cached = try database.cachedMetadataResponse(url: key, resourceKind: policy.cacheKey).map { decodedCache($0, policy: policy) }
+        let cached = usingCache ? try database.cachedMetadataResponse(url: key, resourceKind: policy.cacheKey) : nil
         let age = cached.map { timestamp.timeIntervalSince($0.validatedAt) }
         // A pre-v20 changelog cache has no final URL. Revalidate once even when its body is
         // fresh, so relative links do not silently resolve against an old redirect source.
@@ -204,10 +270,16 @@ public final class MetadataHTTPClient: @unchecked Sendable {
             !policy.requiresFinalURL || cached.statusCode == 404 || cached.finalURL != nil
         {
             if cached.statusCode == 404 { throw MetadataHTTPError.notFound }
-            guard let body = cached.body else { throw MetadataHTTPError.invalidResponse }
-            return MetadataHTTPResponse(body: body, finalURL: cachedFinalURL(cached, requested: url, policy: policy))
+            return .cached(cached, finalURL: cachedFinalURL(cached, requested: url, policy: policy))
+        }
+        if offline {
+            guard let cached else { throw MetadataHTTPError.transport("Offline, and not cached.") }
+            if cached.statusCode == 404 { throw MetadataHTTPError.notFound }
+            return .cached(cached, finalURL: cachedFinalURL(cached, requested: url, policy: policy))
         }
         if let failure = failures.withLock({ $0[key] }) { throw failure }
+        let host = url.host?.lowercased() ?? ""
+        if let stalled = stalledHosts.withLock({ $0[host] }), stalled.count >= Self.stalledHostLimit { throw stalled.failure }
         if policy.serialGitHub {
             let githubConcurrency = policy.token != nil ? Self.githubConcurrencyAuthenticated : Self.githubConcurrencyAnonymous
             try acquire(githubConcurrency, until: deadline)
@@ -229,6 +301,8 @@ public final class MetadataHTTPClient: @unchecked Sendable {
             if case .cancelled = failure { return }
             if case .timedOut = failure, request.timeoutInterval < policy.timeout { return }
             self.failures.withLock { $0[key] = failure }
+            if case .timedOut = failure {} else if !failure.isUnreachableHost { return }
+            self.stalledHosts.withLock { $0[host] = (($0[host]?.count ?? 0) + 1, failure) }
         }
         request.setValue(policy.accept, forHTTPHeaderField: "Accept")
         for (name, value) in policy.headers { request.setValue(value, forHTTPHeaderField: name) }
@@ -256,14 +330,12 @@ public final class MetadataHTTPClient: @unchecked Sendable {
         let validatedAt = now()
         if response.statusCode == 304, cached == nil { throw MetadataHTTPError.invalidResponse }
         if response.statusCode == 304, let cached {
-            try database.storeMetadataResponse(
-                url: key, resourceKind: policy.cacheKey, statusCode: cached.statusCode, body: encodedCacheBody(cached.body, policy: policy),
-                etag: response.value(forHTTPHeaderField: "ETag") ?? cached.etag,
+            try database.touchMetadataResponse(
+                url: key, resourceKind: policy.cacheKey, etag: response.value(forHTTPHeaderField: "ETag") ?? cached.etag,
                 lastModified: response.value(forHTTPHeaderField: "Last-Modified") ?? cached.lastModified, validatedAt: validatedAt,
                 finalURL: response.url?.absoluteString ?? cached.finalURL)
             if cached.statusCode == 404 { throw MetadataHTTPError.notFound }
-            guard let body = cached.body else { throw MetadataHTTPError.invalidResponse }
-            return MetadataHTTPResponse(body: body, finalURL: response.url ?? cachedFinalURL(cached, requested: url, policy: policy))
+            return .cached(cached, finalURL: response.url ?? cachedFinalURL(cached, requested: url, policy: policy))
         }
         if response.statusCode == 404 {
             try database.storeMetadataResponse(
@@ -277,10 +349,10 @@ public final class MetadataHTTPClient: @unchecked Sendable {
         }
         guard (200...299).contains(response.statusCode) else { throw MetadataHTTPError.transport("Metadata server returned HTTP \(response.statusCode).") }
         try database.storeMetadataResponse(
-            url: key, resourceKind: policy.cacheKey, statusCode: response.statusCode, body: encodedCacheBody(data, policy: policy),
+            url: key, resourceKind: policy.cacheKey, statusCode: response.statusCode, body: Self.encoded(data),
             etag: response.value(forHTTPHeaderField: "ETag"), lastModified: response.value(forHTTPHeaderField: "Last-Modified"), validatedAt: validatedAt,
             finalURL: response.url?.absoluteString)
-        return MetadataHTTPResponse(body: data, finalURL: response.url ?? url)
+        return .downloaded(MetadataHTTPResponse(body: data, finalURL: response.url ?? url))
     }
 
     private func cachedFinalURL(_ cached: CachedMetadataResponse, requested url: URL, policy: MetadataHTTPPolicy) -> URL {
@@ -292,10 +364,10 @@ public final class MetadataHTTPClient: @unchecked Sendable {
         let host = url.host?.lowercased() ?? ""
         switch resource {
         case .homebrewCaskCatalog:
-            // ~19 MB of JSON (2 MB on the wire); cached compressed and revalidated with its ETag.
+            // ~19 MB of JSON (2 MB on the wire), revalidated with its ETag.
             return MetadataHTTPPolicy(
                 cacheKey: "homebrew-cask-catalog-v1", allowedHosts: ["formulae.brew.sh"], responseLimit: 64 * 1_048_576, accept: "application/json",
-                compressesCache: true, maxAge: 60 * 60)
+                maxAge: 60 * 60)
         case .electronUpdateFeed:
             return MetadataHTTPPolicy(
                 cacheKey: "electron-update-feed-v1", allowedHosts: [host], responseLimit: 1_048_576,
@@ -303,15 +375,15 @@ public final class MetadataHTTPClient: @unchecked Sendable {
         case .macPortsPort:
             return MetadataHTTPPolicy(
                 cacheKey: "macports-port-v1", allowedHosts: ["ports.macports.org"], responseLimit: 1_048_576, accept: "application/json",
-                compressesCache: true, maxAge: 6 * 60 * 60)
+                maxAge: 6 * 60 * 60)
         case .cratesIndex:
             return MetadataHTTPPolicy(
                 cacheKey: "crates-index-v1", allowedHosts: ["index.crates.io"], responseLimit: 16 * 1_048_576, accept: "application/json, text/plain",
-                compressesCache: true, maxAge: 60 * 60)
+                maxAge: 60 * 60)
         case .blackmagicDownloads:
             return MetadataHTTPPolicy(
                 cacheKey: "blackmagic-downloads-v1", allowedHosts: ["www.blackmagicdesign.com"], responseLimit: 8 * 1_048_576, accept: "application/json",
-                compressesCache: true, maxAge: 60 * 60)
+                maxAge: 60 * 60)
         case .appStoreLookup:
             return MetadataHTTPPolicy(
                 cacheKey: "app-store-lookup-v1", allowedHosts: ["itunes.apple.com"], responseLimit: 1_048_576, accept: "application/json",
@@ -325,20 +397,19 @@ public final class MetadataHTTPClient: @unchecked Sendable {
             // Project sites move their changelogs behind redirects to docs hosts and CDNs.
             return MetadataHTTPPolicy(
                 cacheKey: "changelog-page-v1", allowedHosts: [host], responseLimit: 8 * 1_048_576,
-                accept: "text/html, text/markdown, text/plain;q=0.9, */*;q=0.5", compressesCache: true, redirectsToPublicHosts: true,
+                accept: "text/html, text/markdown, text/plain;q=0.9, */*;q=0.5", redirectsToPublicHosts: true,
                 requiresFinalURL: true)
         case .packageRegistry:
             return MetadataHTTPPolicy(
                 cacheKey: "package-registry-v1", allowedHosts: ["registry.npmjs.org", "pypi.org", "crates.io", "formulae.brew.sh"],
-                responseLimit: 16 * 1_048_576, accept: "application/json", compressesCache: true, maxAge: 24 * 60 * 60)
+                responseLimit: 16 * 1_048_576, accept: "application/json", maxAge: 24 * 60 * 60)
         case .steamNews:
             return MetadataHTTPPolicy(
                 cacheKey: "steam-news-v1", allowedHosts: ["api.steampowered.com"], responseLimit: 16 * 1_048_576, accept: "application/json",
-                compressesCache: true, maxAge: 60 * 60)
+                maxAge: 60 * 60)
         case .appStorePage:
             return MetadataHTTPPolicy(
-                cacheKey: "app-store-page-v1", allowedHosts: ["apps.apple.com"], responseLimit: 8 * 1_048_576, accept: "text/html",
-                compressesCache: true)
+                cacheKey: "app-store-page-v1", allowedHosts: ["apps.apple.com"], responseLimit: 8 * 1_048_576, accept: "text/html")
         case .githubChangelog:
             return MetadataHTTPPolicy(
                 cacheKey: "github-changelog-v2", allowedHosts: ["raw.githubusercontent.com"], responseLimit: 2_097_152, accept: "text/plain", headers: [:],
@@ -359,26 +430,43 @@ public final class MetadataHTTPClient: @unchecked Sendable {
     private func githubPolicy(_ name: String, responseLimit limit: Int, maxAge: TimeInterval = 6 * 60 * 60) -> MetadataHTTPPolicy {
         let token = githubToken()
         let representation = token.map { "auth-\(fingerprint(Data($0.utf8)))" } ?? "anonymous"
+        // Responses cached under a previous token (the GitHub CLI's rotate) or none are never
+        // asked for again; they'd sit in the cache for a month.
+        let pruned = prunedOtherCredentials.withLock { done in
+            defer { done = true }
+            return done
+        }
+        if !pruned {
+            try? database.deleteGitHubResponses(except: representation)
+        }
         return MetadataHTTPPolicy(
             cacheKey: "\(name)-v3-\(representation)", allowedHosts: ["api.github.com"], responseLimit: limit, accept: "application/vnd.github+json",
             headers: ["X-GitHub-Api-Version": "2022-11-28", "User-Agent": SiftVersion.userAgent], token: token, serialGitHub: true,
             rateLimitKey: representation, maxAge: maxAge)
     }
 
-    /// Large catalogs are stored LZFSE-compressed; everything else is stored as received.
-    private func encodedCacheBody(_ body: Data?, policy: MetadataHTTPPolicy) -> Data? {
-        guard policy.compressesCache, let body else { return body }
-        return (try? (body as NSData).compressed(using: .lzfse) as Data) ?? body
+    /// Bodies are stored LZFSE-compressed when that makes them smaller (JSON and HTML shrink
+    /// five- to tenfold); tiny ones are stored as received.
+    private static func encoded(_ body: Data) -> Data {
+        guard body.count >= 512 else { return body }
+        return MappedData.lzfseCompressed(body) ?? body
     }
 
-    private func decodedCache(_ cached: CachedMetadataResponse, policy: MetadataHTTPPolicy) -> CachedMetadataResponse {
-        guard policy.compressesCache, let body = cached.body else { return cached }
-        // An undecodable body is treated as no body, which forces a fresh download.
-        let decoded = try? (body as NSData).decompressed(using: .lzfse) as Data
-        return CachedMetadataResponse(
-            statusCode: cached.statusCode, body: decoded, etag: decoded == nil ? nil : cached.etag, lastModified: decoded == nil ? nil : cached.lastModified,
-            validatedAt: decoded == nil ? .distantPast : cached.validatedAt, finalURL: cached.finalURL)
+    /// A stored body as received; nil when it no longer decodes. A compressed body is recognized
+    /// by its LZFSE block magic ("bvx"), which JSON, XML, HTML, and changelog text never start
+    /// with; anything else was stored as received.
+    private static func decoded(_ body: Data, limit: Int) -> Data? {
+        guard body.starts(with: lzfseMagic) else { return body }
+        return MappedData.lzfseDecompressed(body, limit: limit)
     }
+
+    private func decodedBody(_ cached: CachedMetadataResponse, policy: MetadataHTTPPolicy) -> Data? {
+        cached.body.flatMap { Self.decoded($0, limit: policy.responseLimit) }
+    }
+
+    private static let lzfseMagic = Data("bvx".utf8)
+    /// A saved derived value (the cask catalog's index is a few megabytes) is far smaller than this.
+    private static let derivedValueLimit = 64 * 1_048_576
 
     private func githubToken() -> String? {
         if let token = [environment["GITHUB_TOKEN"], environment["GH_TOKEN"]].compactMap({ $0?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty }).first
@@ -555,7 +643,6 @@ private struct MetadataHTTPPolicy: Sendable {
     var token: String?
     var serialGitHub = false
     var rateLimitKey: String?
-    var compressesCache = false
     /// Redirects may leave `allowedHosts` for any public HTTPS host (see `isPublicHTTPSURL`).
     var redirectsToPublicHosts = false
     var requiresFinalURL = false
@@ -616,11 +703,27 @@ private final class MetadataHTTPSessionDelegate: NSObject, URLSessionDataDelegat
 
 private final class HTTPDataResult: @unchecked Sendable {
     private let lock = NSLock(); private let semaphore = DispatchSemaphore(value: 0); private let completionSemaphore = DispatchSemaphore(value: 0)
-    private var data = Data(); private var response: HTTPURLResponse?; private var failure: Error?; private var completed = false; private var finished = false
+    private var response: HTTPURLResponse?; private var failure: Error?; private var completed = false; private var finished = false
+    /// The body is written into one mapping of its whole size limit (see MappedData), not grown
+    /// by reallocation: each larger copy would otherwise stay counted after it was freed.
+    private var buffer: (pointer: UnsafeMutableRawPointer, capacity: Int)?
+    private var count = 0
+    private var body: Data?
+    deinit { if let buffer { MappedData.release(buffer.pointer, capacity: buffer.capacity) } }
     func setResponse(_ response: HTTPURLResponse) { lock.withLock { self.response = response } }
     func append(_ bytes: Data, limit: Int) -> Bool {
         lock.withLock {
-            guard failure == nil, bytes.count <= limit, data.count <= limit - bytes.count else { return false }; data.append(bytes); return true
+            guard failure == nil, body == nil, bytes.count <= limit, count <= limit - bytes.count else { return false }
+            if buffer == nil {
+                guard let pointer = MappedData.reserve(limit) else { return false }
+                buffer = (pointer, limit)
+            }
+            guard let buffer else { return false }
+            bytes.withUnsafeBytes { source in
+                if let base = source.baseAddress { (buffer.pointer + count).copyMemory(from: base, byteCount: source.count) }
+            }
+            count += bytes.count
+            return true
         }
     }
     func fail(_ error: Error) {
@@ -648,7 +751,20 @@ private final class HTTPDataResult: @unchecked Sendable {
     func value() -> Result<(Data, HTTPURLResponse), Error> {
         lock.withLock {
             if let failure { return .failure(failure) }; guard let response else { return .failure(MetadataHTTPError.invalidResponse) };
-            return .success((data, response))
+            if body == nil {
+                if let buffer {
+                    // A small body is copied so its mapping, sized for the largest, goes now.
+                    body =
+                        count >= MappedData.threshold
+                        ? MappedData.data(taking: buffer.pointer, count: count, capacity: buffer.capacity)
+                        : Data(UnsafeRawBufferPointer(start: buffer.pointer, count: count))
+                    if count < MappedData.threshold { MappedData.release(buffer.pointer, capacity: buffer.capacity) }
+                    self.buffer = nil
+                } else {
+                    body = Data()
+                }
+            }
+            return .success((body ?? Data(), response))
         }
     }
 }

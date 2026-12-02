@@ -40,10 +40,9 @@ public struct HomebrewCaskCatalog: Codable, Sendable {
     public static let url = URL(string: "https://formulae.brew.sh/api/cask.json")!
 
     public init(data: Data) throws {
-        guard let document = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { throw MetadataHTTPError.invalidResponse }
         var casks: [Cask] = []
-        for cask in document {
-            guard let token = cask["token"] as? String, let version = cask["version"] as? String, version != "latest", !version.isEmpty else { continue }
+        try JSONArrayElements.forEachObject(in: data) { cask in
+            guard let token = cask["token"] as? String, let version = cask["version"] as? String, version != "latest", !version.isEmpty else { return }
             let artifacts = cask["artifacts"] as? [[String: Any]] ?? []
             var appNames = Set<String>()
             var quits = Set<String>()

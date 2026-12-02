@@ -38,15 +38,15 @@ extension ChangelogResolver {
                         }
                     return Self.ownProductReleases(items, name: currentName, preferCLI: preferCLI, repository: repository.path)
                 }
-                guard let parsed = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { throw MetadataHTTPError.invalidResponse }
+                guard let parsed = try? JSONDecoder().decode([GitHubRelease].self, from: data) else { throw MetadataHTTPError.invalidResponse }
                 releases = parsed
             }
-            for release in releases where release["draft"] as? Bool != true && (prereleases || release["prerelease"] as? Bool != true) {
-                guard let tag = release["tag_name"] as? String else { continue }
-                let title = (release["name"] as? String)?.trimmingCharacters(in: .whitespaces)
+            for release in releases where release.draft != true && (prereleases || release.prerelease != true) {
+                guard let tag = release.tag else { continue }
+                let title = release.name?.trimmingCharacters(in: .whitespaces)
                 let version = ChangelogVersion.token(in: tag) ?? title.flatMap(ChangelogVersion.token(in:)) ?? tag
-                let date = (release["published_at"] as? String).flatMap { ChangelogDocument.isoDate($0) }
-                var body = ChangelogDocument.tidy((release["body"] as? String) ?? "")
+                let date = release.publishedAt.flatMap { ChangelogDocument.isoDate($0) }
+                var body = ChangelogDocument.tidy(release.body ?? "")
                 // Some projects paste their whole changelog file into every release.
                 let sections = ChangelogDocument.entries(fromMarkdown: body, sourceURL: nil)
                 if sections.count > 1, let own = sections.first(where: { ChangelogVersion.matches($0.version, version) }) { body = own.content }
@@ -55,44 +55,98 @@ extension ChangelogResolver {
                 entries.append(
                     ChangelogEntry(
                         version: version, title: titled, date: date, content: body,
-                        sourceURL: release["html_url"] as? String ?? "https://github.com/\(repository.path)/releases/tag/\(tag)"))
+                        sourceURL: release.url ?? "https://github.com/\(repository.path)/releases/tag/\(tag)"))
             }
             if listed != nil || releases.count < 100 { break }
         }
         return Self.ownProductReleases(entries, name: currentName, preferCLI: preferCLI, repository: repository.path)
     }
 
-    /// A repository's releases from GitHub's GraphQL API, newest first, under the names its REST
-    /// API uses. A later page that fails ends the list there, as with REST.
-    private func githubGraphQLReleases(_ repository: GitHubRepository) throws -> [[String: Any]] {
+    /// The fields of a release Sift reads, decoded from REST's lists (whose every release also
+    /// carries its assets) or GraphQL's nodes into native strings, rather than every field of a
+    /// page as Foundation objects: a project with 900 releases otherwise held tens of megabytes.
+    struct GitHubRelease: Decodable {
+        var tag: String?
+        var name: String?
+        var publishedAt: String?
+        var body: String?
+        var url: String?
+        var draft: Bool?
+        var prerelease: Bool?
+
+        private enum RESTKeys: String, CodingKey {
+            case tag = "tag_name", name, publishedAt = "published_at", body, url = "html_url", draft, prerelease
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: RESTKeys.self)
+            tag = try? container.decodeIfPresent(String.self, forKey: .tag)
+            name = try? container.decodeIfPresent(String.self, forKey: .name)
+            publishedAt = try? container.decodeIfPresent(String.self, forKey: .publishedAt)
+            body = try? container.decodeIfPresent(String.self, forKey: .body)
+            url = try? container.decodeIfPresent(String.self, forKey: .url)
+            draft = try? container.decodeIfPresent(Bool.self, forKey: .draft)
+            prerelease = try? container.decodeIfPresent(Bool.self, forKey: .prerelease)
+        }
+
+        /// A GraphQL release node.
+        struct Node: Decodable {
+            var tagName: String?
+            var name: String?
+            var publishedAt: String?
+            var description: String?
+            var url: String?
+            var isDraft: Bool?
+            var isPrerelease: Bool?
+        }
+
+        init(_ node: Node) {
+            (tag, name, publishedAt, body, url, draft, prerelease) =
+                (node.tagName, node.name, node.publishedAt, node.description, node.url, node.isDraft, node.isPrerelease)
+        }
+    }
+
+    /// One page of GitHub's GraphQL answer for a repository's releases.
+    private struct GraphQLReleasePage: Decodable {
+        struct Releases: Decodable {
+            struct PageInfo: Decodable {
+                var hasNextPage: Bool?
+                var endCursor: String?
+            }
+            var pageInfo: PageInfo?
+            var nodes: [GitHubRelease.Node?]?
+        }
+        struct Repository: Decodable { var releases: Releases? }
+        struct Payload: Decodable { var repository: Repository? }
+        struct GraphQLError: Decodable {}
+        var data: Payload?
+        var errors: [GraphQLError]?
+    }
+
+    /// A repository's releases from GitHub's GraphQL API, newest first. A later page that fails
+    /// ends the list there, as with REST.
+    private func githubGraphQLReleases(_ repository: GitHubRepository) throws -> [GitHubRelease] {
         let query = """
             query($owner: String!, $name: String!, $after: String) { repository(owner: $owner, name: $name) {
             releases(first: 100, after: $after, orderBy: {field: CREATED_AT, direction: DESC}) {
             pageInfo { hasNextPage endCursor } nodes { tagName name publishedAt description url isDraft isPrerelease } } } }
             """
         let url = URL(string: "https://api.github.com/graphql")!
-        var releases: [[String: Any]] = []
+        var releases: [GitHubRelease] = []
         var cursor: String?
         for page in 1...githubPages {
             let variables: [String: Any] = ["owner": repository.owner, "name": repository.name, "after": cursor ?? NSNull()]
-            let list: [String: Any]
+            let list: GraphQLReleasePage.Releases
             do {
                 let body = try JSONSerialization.data(withJSONObject: ["query": query, "variables": variables], options: .sortedKeys)
-                let document = try JSONSerialization.jsonObject(with: client.fetch(url, resource: .githubReleaseList, body: body).body) as? [String: Any]
-                guard document?["errors"] == nil,
-                    let found = ((document?["data"] as? [String: Any])?["repository"] as? [String: Any])?["releases"] as? [String: Any]
-                else { throw MetadataHTTPError.invalidResponse }
+                let document = try autoreleasepool {
+                    try JSONDecoder().decode(GraphQLReleasePage.self, from: client.fetch(url, resource: .githubReleaseList, body: body).body)
+                }
+                guard document.errors == nil, let found = document.data?.repository?.releases else { throw MetadataHTTPError.invalidResponse }
                 list = found
             } catch  where page > 1 { break }
-            for node in list["nodes"] as? [[String: Any]] ?? [] {
-                releases.append([
-                    "tag_name": node["tagName"] as Any, "name": node["name"] as Any, "published_at": node["publishedAt"] as Any,
-                    "body": node["description"] as Any, "html_url": node["url"] as Any, "draft": node["isDraft"] as Any,
-                    "prerelease": node["isPrerelease"] as Any
-                ])
-            }
-            let info = list["pageInfo"] as? [String: Any]
-            guard info?["hasNextPage"] as? Bool == true, let next = info?["endCursor"] as? String else { break }
+            releases += (list.nodes ?? []).compactMap { $0.map(GitHubRelease.init) }
+            guard list.pageInfo?.hasNextPage == true, let next = list.pageInfo?.endCursor else { break }
             cursor = next
         }
         return releases

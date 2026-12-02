@@ -97,7 +97,8 @@ public struct ChangelogResolver: Sendable {
         for source in hints.sources {
             if client.isCancelled { return .failure("Changelog fetch interrupted.") }
             do {
-                let fetched = try fetch(source, hints: hints)
+                // Each source's downloads and parsed documents go when it's done, not at exit.
+                let fetched = try autoreleasepool { try fetch(source, hints: hints) }
                 // The app's own feed counts with a single version: it records each release as it appears.
                 let versionCount = fetched.filter { ChangelogVersion.token(in: $0.version) == $0.version }.count
                 if versionsOnly == nil,
@@ -494,7 +495,15 @@ public struct ChangelogResolver: Sendable {
 
     func fetchPage(_ url: URL, resource: MetadataResource) throws -> (text: String, url: URL) {
         let response = try client.fetch(url, resource: resource)
-        return (String(data: response.body, encoding: .utf8) ?? String(decoding: response.body, as: UTF8.self), response.finalURL)
+        return (Self.text(response.body), response.finalURL)
+    }
+
+    /// A page's text as a native string. `String(data:encoding:)` can hand back one backed by an
+    /// NSString, whose every search on a large page (a sitemap of 50,000 entries) bridges and
+    /// leaves autoreleased objects behind. Invalid bytes become U+FFFD, and a UTF-8 BOM is dropped.
+    static func text(_ data: Data) -> String {
+        let text = String(decoding: data, as: UTF8.self)
+        return text.first == "\u{FEFF}" ? String(text.dropFirst()) : text
     }
 
     /// As many requests at once as the HTTP client allows, so the reading that follows finds
@@ -502,7 +511,7 @@ public struct ChangelogResolver: Sendable {
     /// cached and is met again there.
     func warm(_ urls: [URL], resource: MetadataResource) {
         guard urls.count > 1 else { return }
-        DispatchQueue.concurrentPerform(iterations: urls.count) { index in _ = try? client.fetch(urls[index], resource: resource) }
+        DispatchQueue.concurrentPerform(iterations: urls.count) { index in client.prefetch(urls[index], resource: resource) }
     }
 
     /// Requests a loop may stop early in, warmed a few at a time: ahead of the loop, but not far ahead.

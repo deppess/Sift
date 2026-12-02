@@ -104,26 +104,74 @@ enum ChangelogVersion {
     nonisolated(unsafe) private static let paddedRelease = #/(?i)^[a-z][\w.+-]*\s+v?(0\d{2})\s*$/#
     nonisolated(unsafe) private static let channelSuffix = #/^(\d+(?:\.\d+)+)[a-z]+\d*$/#
     nonisolated(unsafe) private static let calendarVersion = #/^(19|20)\d\d\.\d{1,2}\.\d{1,2}$/#
+    nonisolated(unsafe) private static let javaUpdate = #/^(\d+),(\d+),\d+$/#
+    nonisolated(unsafe) private static let revisionSuffix = #/^(.+)_\d+$/#
+    nonisolated(unsafe) private static let buildPrefixed = #/^[a-z]+\d*_(\d+(?:\.\d+)+)(?:-\d+)?$/#
+    nonisolated(unsafe) private static let channelNamed = #/^(\d+(?:\.\d+)+)[._-](?:stable|release)(?:[._-]?\d+)?$/#
 
     /// The first version-looking token: "v2.103.2" in "Release v2.103.2 (2026-10-21)" is
     /// "2.103.2"; "Version 8" is "8".
     static func token(in text: String) -> String? {
         // Every pattern needs a digit; most body lines and headings tested have none.
         guard text.contains(where: \.isNumber) else { return nil }
-        // A short word may be attached: "go1.25.0", "bash-5.3-release", "v2.1".
-        if let match = text.firstMatch(of: rangeTarget), text.range(of: "from", options: .caseInsensitive) != nil {
-            return String(match.1)
+        // Most entries' versions are just that ("1.4.2", "v2.0"): no pattern needs to run.
+        if let plain = plainVersion(text) { return plain }
+        // The patterns are tried only where the words or numbers each one needs appear: a long
+        // plain-text changelog asks this of every line with a digit in it.
+        let lower = text.lowercased()
+        if hasDottedNumber(text) {
+            // A short word may be attached: "go1.25.0", "bash-5.3-release", "v2.1".
+            if lower.containsBytes("from"), lower.containsBytes("to"), let match = text.firstMatch(of: rangeTarget) { return String(match.1) }
+            // The number after "release" or "version" wins over others ("POSIX 1003.1" in a heading).
+            if lower.containsBytes("release") || lower.containsBytes("version"), let match = text.firstMatch(of: namedVersion) { return String(match.1) }
+            // A license's version isn't the item's ("SPDX-License-Identifier: GPL-2.0-only").
+            if lower.containsBytes("gpl") {
+                if let match = text.matches(of: anyVersion).first(where: { !$0.0.lowercased().contains("gpl") }) { return String(match.1) }
+            } else if let match = text.firstMatch(of: anyVersion) {
+                return String(match.1)
+            }
         }
-        // The number after "release" or "version" wins over others ("POSIX 1003.1" in a heading).
-        if let match = text.firstMatch(of: namedVersion) { return String(match.1) }
-        // A license's version isn't the item's ("SPDX-License-Identifier: GPL-2.0-only").
-        if let match = text.matches(of: anyVersion).first(where: { !$0.0.lowercased().contains("gpl") }) { return String(match.1) }
-        if let match = text.firstMatch(of: wholeNumberVersion), let number = match.1 ?? match.2 { return String(number) }
-        if let match = text.firstMatch(of: paddedRelease) { return String(match.1) }
+        if lower.containsBytes("version") || lower.containsBytes("build"), let match = text.firstMatch(of: wholeNumberVersion),
+            let number = match.1 ?? match.2
+        {
+            return String(number)
+        }
+        if lower.containsBytes("0"), let match = text.firstMatch(of: paddedRelease) { return String(match.1) }
         // A bare build number standing for the version (VirtualDJ's "9729"), though not a year
         // heading ("2026") over a year's releases.
         if isBuild(text) { return text }
         return nil
+    }
+
+    /// "1.4.2" or "v2.0" alone: what the patterns would find, without running them.
+    private static func plainVersion(_ text: String) -> String? {
+        var digits = text.utf8[...]
+        if digits.first == UInt8(ascii: "v") || digits.first == UInt8(ascii: "V") { digits = digits.dropFirst() }
+        var sawDot = false
+        var previousWasDigit = false
+        for byte in digits {
+            if (UInt8(ascii: "0")...UInt8(ascii: "9")).contains(byte) {
+                previousWasDigit = true
+            } else if byte == UInt8(ascii: "."), previousWasDigit {
+                sawDot = true
+                previousWasDigit = false
+            } else {
+                return nil
+            }
+        }
+        guard sawDot, previousWasDigit else { return nil }
+        return String(Substring(digits))
+    }
+
+    /// A decimal digit, a dot, and a digit: what every dotted-version pattern needs (`\d` is any
+    /// Unicode decimal digit, as here).
+    private static func hasDottedNumber(_ text: String) -> Bool {
+        var previous: (Unicode.Scalar?, Unicode.Scalar?) = (nil, nil)
+        for scalar in text.unicodeScalars {
+            if previous.1 == ".", let first = previous.0, first.properties.numericType == .decimal, scalar.properties.numericType == .decimal { return true }
+            previous = (previous.1, scalar)
+        }
+        return false
     }
 
     /// Whether `left` is a newer version than `right`; an entry without a version orders as equal.
@@ -152,13 +200,13 @@ enum ChangelogVersion {
         var value = installed.trimmingCharacters(in: .whitespaces)
         if let paren = value.firstIndex(of: "(") { value = String(value[..<paren]).trimmingCharacters(in: .whitespaces) }
         // Java 8's 8,504,01 is 8.0.504 (update 504).
-        if let match = value.firstMatch(of: #/^(\d+),(\d+),\d+$/#) { value = "\(match.1).0.\(match.2)" }
+        if let match = value.firstMatch(of: javaUpdate) { value = "\(match.1).0.\(match.2)" }
         if let comma = value.firstIndex(of: ",") { value = String(value[..<comma]) }
-        if let match = value.firstMatch(of: #/^(.+)_\d+$/#) { value = String(match.1) }
+        if let match = value.firstMatch(of: revisionSuffix) { value = String(match.1) }
         // Miniconda's py314_26.9.4-0: the Python build prefix and package revision go.
-        if let match = value.firstMatch(of: #/^[a-z]+\d*_(\d+(?:\.\d+)+)(?:-\d+)?$/#) { value = String(match.1) }
+        if let match = value.firstMatch(of: buildPrefixed) { value = String(match.1) }
         // Warp's 0.2026.10.21.08.25.stable_02: the channel goes.
-        if let match = value.firstMatch(of: #/^(\d+(?:\.\d+)+)[._-](?:stable|release)(?:[._-]?\d+)?$/#) { value = String(match.1) }
+        if let match = value.firstMatch(of: channelNamed) { value = String(match.1) }
         if value.lowercased().hasPrefix("v"), value.dropFirst().first?.isNumber == true { value.removeFirst() }
         return value
     }
