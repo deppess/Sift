@@ -45,18 +45,20 @@ public enum SiftCLI {
                 let items =
                     try target == "apps"
                     ? database.nativeApplicationItems(includeAll: invocation.includeAll) : database.catalogItems(includeAll: invocation.includeAll)
-                let matches = items.filter {
-                    $0.selector.localizedCaseInsensitiveHasPrefix(prefix) || $0.aliases.contains { $0.localizedCaseInsensitiveHasPrefix(prefix) }
+                let matches = items.filter { item in
+                    ([item.selector, item.name] + item.aliases).contains { $0.localizedCaseInsensitiveHasPrefix(prefix) }
                 }
-                var aliasSelectors: [String: Set<String>] = [:]
+                var nameSelectors: [String: Set<String>] = [:]
                 for item in items {
-                    for alias in item.aliases { aliasSelectors[alias.lowercased(), default: []].insert(item.selector) }
+                    for alias in [item.name] + item.aliases { nameSelectors[alias.lowercased(), default: []].insert(item.selector) }
                 }
                 for item in matches.prefix(200) {
-                    let friendly = item.aliases.first { $0.localizedCaseInsensitiveHasPrefix(prefix) && aliasSelectors[$0.lowercased()]?.count == 1 }
-                    let value = friendly ?? item.selector
-                    print(
-                        "\(value.terminalInline)\t\(item.name.terminalInline) · \(item.kind.rawValue) · \(item.installedVersion?.terminalInline ?? "unknown")")
+                    // The name people know it by ("Balatro", not its Steam app ID), or the selector
+                    // when another item shares it.
+                    let friendly = ([item.name] + item.aliases).first {
+                        $0.localizedCaseInsensitiveHasPrefix(prefix) && nameSelectors[$0.lowercased()]?.count == 1
+                    }
+                    print("\((friendly ?? item.selector).terminalInline)\t\(CompletionRenderer.describe(item))")
                 }
                 return EXIT_SUCCESS
             }
@@ -107,6 +109,31 @@ public enum SiftCLI {
                 FileHandle.standardError.write(Data("changelogs found: \(clean + flagged)/\(lines.count), \(clean) with no audit flags\n".utf8))
                 return EXIT_SUCCESS
             }
+            if case let .schedule(action) = invocation.command {
+                switch action {
+                case .on:
+                    try RefreshSchedule.install(
+                        interval: invocation.every ?? RefreshSchedule.defaultInterval,
+                        databasePath: invocation.databaseURL.map { $0.absoluteURL.standardizedFileURL.path })
+                case .off: try RefreshSchedule.remove()
+                case .status: break
+                }
+                print(try renderSchedule(RefreshSchedule.status(), action: action, invocation: invocation))
+                return EXIT_SUCCESS
+            }
+            if case .scheduledRefresh = invocation.command {
+                // Low Power Mode asks for background work to wait; the next run catches up.
+                if ProcessInfo.processInfo.isLowPowerModeEnabled { return EXIT_SUCCESS }
+                let database = try Database(url: invocation.databaseURL ?? SiftApplication.defaultDatabaseURL())
+                let summary = try RefreshCoordinator(database: database).refresh(homebrewUpdate: .automatic(maximumAge: 24 * 60 * 60), progress: nil)
+                // Nobody waits on it, so it isn't held to fetch's time limit.
+                let interrupted = try handlingInterrupts(progress: nil) { control in
+                    _ = try prefetch(database, control: control, progress: nil, timeLimit: scheduledFetchLimit)
+                    return control.isInterrupted
+                }
+                if interrupted { return 128 + SIGINT }
+                return summary.status == .success ? EXIT_SUCCESS : EXIT_FAILURE
+            }
             if case .refresh = invocation.command {
                 let databaseURL = try invocation.databaseURL ?? SiftApplication.defaultDatabaseURL()
                 let database = try Database(url: databaseURL)
@@ -118,72 +145,48 @@ public enum SiftCLI {
                     }
                 let progress = refreshProgress(invocation)
                 progress?("Refreshing…")
-                let summary = try RefreshCoordinator(database: database).refresh(homebrewUpdate: homebrewUpdate, progress: progress)
+                var summary = try RefreshCoordinator(database: database).refresh(homebrewUpdate: homebrewUpdate, progress: progress)
                 progress?("")
+                // Changelogs for what's pending or just changed, from the inventory just written.
+                var interrupted = false
+                if !invocation.noFetch {
+                    (summary.changelogLookups, interrupted) = try handlingInterrupts(progress: progress) { control in
+                        (try prefetch(database, control: control, progress: progress), control.isInterrupted)
+                    }
+                }
                 print(
                     invocation.json
                         ? try RefreshRenderer.json(summary)
                         : RefreshRenderer.humanReadable(summary, style: TerminalStyle(enabled: colorEnabled(invocation))))
-                return summary.status == .success ? EXIT_SUCCESS : EXIT_FAILURE
-            }
-            if case .fetch = invocation.command {
-                // Install the handler before opening or migrating the database: Ctrl+C during
-                // startup must not cut off a SQLite transaction either.
-                let interrupted = Mutex(false)
-                let activeService = Mutex<ChangelogService?>(nil)
-                let previousHandler = Darwin.signal(SIGINT, SIG_IGN)
-                let interruptSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
-                let progress = refreshProgress(invocation)
-                interruptSource.setEventHandler {
-                    let first = interrupted.withLock { value -> Bool in
-                        defer { value = true }
-                        return !value
-                    }
-                    if first {
-                        activeService.withLock { $0 }?.cancel()
-                        progress?("")
-                        FileHandle.standardError.write(Data("sift: Stopping changelog fetch safely…\n".utf8))
-                    }
-                }
-                interruptSource.resume()
-                defer {
-                    interruptSource.cancel()
-                    Darwin.signal(SIGINT, previousHandler)
-                }
-                let databaseURL = invocation.databaseURL ?? SiftApplication.existingDefaultDatabaseURL()
-                guard let databaseURL, FileManager.default.fileExists(atPath: databaseURL.path) else {
-                    throw FetchError.missingCache
-                }
-                let database = try Database.writer(url: databaseURL)
-                if interrupted.withLock({ $0 }) { return 128 + SIGINT }
-                let service = ChangelogService(
-                    database: database,
-                    renderer: { url in renderPage(url, cancelled: { interrupted.withLock { $0 } }) })
-                activeService.withLock { $0 = service }
-                if interrupted.withLock({ $0 }) { service.cancel(); return 128 + SIGINT }
-                progress?("Fetching changelogs…")
-                let count: Int
-                do {
-                    count = try service.prefetch(
-                        cancelled: { interrupted.withLock { $0 } },
-                        progress: { done, total in
-                            if !interrupted.withLock({ $0 }) { progress?("Fetching changelogs \(done)/\(total)…") }
-                        })
-                } catch {
-                    progress?("")
-                    throw error
-                }
-                progress?("")
-                if interrupted.withLock({ $0 }) {
+                if interrupted {
                     FileHandle.standardError.write(Data("sift: Changelog fetch interrupted; completed cache entries were kept.\n".utf8))
                     return 128 + SIGINT
                 }
-                let style = TerminalStyle(enabled: colorEnabled(invocation))
-                print(
-                    invocation.json
-                        ? try JSONOutput.encode(["lookups": count])
-                        : "\(style.enabled ? style.brand("Sift fetch") + "\n" : "")Changelog lookups: \(style.accent(String(count)))")
-                return EXIT_SUCCESS
+                return summary.status == .success ? EXIT_SUCCESS : EXIT_FAILURE
+            }
+            if case .fetch = invocation.command {
+                let progress = refreshProgress(invocation)
+                // The handler is in place before the database opens: Ctrl+C during startup must
+                // not cut off a SQLite transaction either.
+                return try handlingInterrupts(progress: progress) { control in
+                    let databaseURL = invocation.databaseURL ?? SiftApplication.existingDefaultDatabaseURL()
+                    guard let databaseURL, FileManager.default.fileExists(atPath: databaseURL.path) else {
+                        throw FetchError.missingCache
+                    }
+                    let database = try Database.writer(url: databaseURL)
+                    if control.isInterrupted { return 128 + SIGINT }
+                    let count = try prefetch(database, control: control, progress: progress)
+                    if control.isInterrupted {
+                        FileHandle.standardError.write(Data("sift: Changelog fetch interrupted; completed cache entries were kept.\n".utf8))
+                        return 128 + SIGINT
+                    }
+                    let style = TerminalStyle(enabled: colorEnabled(invocation))
+                    print(
+                        invocation.json
+                            ? try JSONOutput.encode(["lookups": count])
+                            : "\(style.enabled ? style.brand("Sift fetch") + "\n" : "")Changelog lookups: \(style.accent(String(count)))")
+                    return EXIT_SUCCESS
+                }
             }
             let databaseURL = invocation.databaseURL ?? SiftApplication.existingDefaultDatabaseURL()
             guard let databaseURL, FileManager.default.fileExists(atPath: databaseURL.path) else {
@@ -299,7 +302,7 @@ public enum SiftCLI {
                 case let .ambiguous(matches): throw InvocationError.ambiguousSelector(name, matches.map(\.selector))
                 }
                 return EXIT_SUCCESS
-            case .refresh, .fetch:
+            case .refresh, .fetch, .schedule, .scheduledRefresh:
                 return EXIT_FAILURE
             case .completions:
                 return EXIT_FAILURE
@@ -349,9 +352,91 @@ public enum SiftCLI {
             return EXIT_SUCCESS
         case let .apps(.some(selector)), let .show(selector), let .changelog(selector):
             throw InvocationError.missingCatalogItem(selector)
-        case .refresh, .fetch, .completions, .complete, .sweep:
+        case .refresh, .fetch, .completions, .complete, .sweep, .schedule, .scheduledRefresh:
             return EXIT_FAILURE
         }
+    }
+
+    /// How long a scheduled run may spend on changelogs: a first one can have hundreds due.
+    private static let scheduledFetchLimit: TimeInterval = 15 * 60
+
+    /// Ctrl+C, or launchd's SIGTERM, while changelogs are fetched: no new lookup starts, active
+    /// requests and page renders are cancelled, and writes in flight finish.
+    private final class FetchControl: Sendable {
+        private let interrupted = Mutex(false)
+        let service = Mutex<ChangelogService?>(nil)
+        var isInterrupted: Bool { interrupted.withLock { $0 } }
+
+        /// Whether this is the first interruption.
+        func interrupt() -> Bool {
+            interrupted.withLock { value in
+                defer { value = true }
+                return !value
+            }
+        }
+    }
+
+    private static func handlingInterrupts<T>(progress: (@Sendable (String) -> Void)?, _ body: (FetchControl) throws -> T) throws -> T {
+        let control = FetchControl()
+        var restore: [(Int32, sig_t?)] = []
+        var sources: [DispatchSourceSignal] = []
+        for signal in [SIGINT, SIGTERM] {
+            restore.append((signal, Darwin.signal(signal, SIG_IGN)))
+            let source = DispatchSource.makeSignalSource(signal: signal, queue: .global())
+            source.setEventHandler {
+                guard control.interrupt() else { return }
+                control.service.withLock { $0 }?.cancel()
+                progress?("")
+                FileHandle.standardError.write(Data("sift: Stopping changelog fetch safely…\n".utf8))
+            }
+            source.resume()
+            sources.append(source)
+        }
+        defer {
+            sources.forEach { $0.cancel() }
+            restore.forEach { _ = Darwin.signal($0.0, $0.1) }
+        }
+        return try body(control)
+    }
+
+    /// Changelogs of pending updates and recent changes; returns how many were looked up.
+    private static func prefetch(
+        _ database: Database, control: FetchControl, progress: (@Sendable (String) -> Void)?, timeLimit: TimeInterval = ChangelogService.prefetchTimeLimit
+    ) throws -> Int {
+        let service = ChangelogService(database: database, renderer: { url in renderPage(url, cancelled: { control.isInterrupted }) })
+        control.service.withLock { $0 = service }
+        if control.isInterrupted {
+            service.cancel()
+            return 0
+        }
+        progress?("Fetching changelogs…")
+        defer { progress?("") }
+        return try service.prefetch(
+            timeLimit: timeLimit, cancelled: { control.isInterrupted },
+            progress: { done, total in
+                if !control.isInterrupted { progress?("Fetching changelogs \(done)/\(total)…") }
+            })
+    }
+
+    private static func renderSchedule(_ status: RefreshSchedule.Status, action: Invocation.ScheduleAction, invocation: Invocation) throws -> String {
+        if invocation.json {
+            struct Schedule: Encodable {
+                let scheduled: Bool
+                let loaded: Bool
+                let intervalSeconds: Int?
+                let executable: String?
+            }
+            return try JSONOutput.encode(
+                Schedule(scheduled: status.installed, loaded: status.loaded, intervalSeconds: status.interval.map(Int.init), executable: status.executable))
+        }
+        guard status.installed, let interval = status.interval else {
+            return action == .off ? "The background refresh is off." : "No background refresh. Turn it on with 'sift schedule on'."
+        }
+        var lines = ["Sift refreshes in the background every \(RefreshSchedule.describe(interval)), changelogs included."]
+        if action == .on { lines.append("Runs wait while Low Power Mode is on. Turn it off with 'sift schedule off'.") }
+        if let executable = status.executable { lines.append("Runs \(executable.terminalInline)") }
+        if !status.loaded { lines.append("launchd hasn't loaded it; run 'sift schedule on' again.") }
+        return lines.joined(separator: "\n")
     }
 
     /// A status line on a terminal while the refresh runs; each message replaces the last, and an
@@ -387,7 +472,7 @@ public enum SiftCLI {
     /// read the cache start as they are.
     public static func relaunchWithLeanAllocatorIfNeeded() {
         let variable = "MallocLargeCache"
-        let heavy: Set<String> = ["refresh", "fetch", "changelog", "__render", "__benchmark", "__sweep"]
+        let heavy: Set<String> = ["refresh", "fetch", "changelog", "__render", "__benchmark", "__sweep", "__scheduled-refresh"]
         guard getenv(variable) == nil, CommandLine.arguments.dropFirst().contains(where: heavy.contains) else { return }
         var size = UInt32(PATH_MAX)
         var path = [CChar](repeating: 0, count: Int(size))
@@ -424,8 +509,10 @@ extension String {
 struct Invocation {
     enum Command {
         case dashboard, refresh, fetch, apps(String?), updates, log(String?), show(String), changelog(String), sweep(String?), completions(CompletionShell),
-            complete(String, String)
+            complete(String, String), schedule(ScheduleAction), scheduledRefresh
     }
+
+    enum ScheduleAction { case status, on, off }
 
     static let helpText = """
         Sift tracks installed apps, packages, updates, and release notes.
@@ -434,8 +521,9 @@ struct Invocation {
 
         Commands:
           (none)                 Show the dashboard
-          refresh                Update the local software inventory
-          fetch                  Fetch changelogs for the cached inventory
+          refresh                Update the inventory and fetch changelogs
+          fetch                  Fetch changelogs without refreshing
+          schedule [on|off]      Refresh automatically in the background
           apps [name]            List apps or show a matching app
           updates                List available updates
           log [name]             Show update history
@@ -448,6 +536,8 @@ struct Invocation {
           --all                  Include hidden or secondary items
           --full                 Show complete details or release notes
           --fetch                Refresh release notes for changelog
+          --no-fetch             Skip changelogs during refresh
+          --every <interval>     How often schedule on refreshes (4h, 1d)
           --since <value>        Filter log by 30d, 2w, 12h, or YYYY-MM-DD
           --update-homebrew      Update Homebrew during refresh
           --no-update-homebrew   Skip Homebrew update during refresh
@@ -461,6 +551,7 @@ struct Invocation {
           sift updates
           sift log --since 2w
           sift changelog "Firefox" --fetch
+          sift schedule on --every 6h
         """
 
     let command: Command
@@ -474,6 +565,8 @@ struct Invocation {
     let updateHomebrew: Bool?
     let since: Date?
     let fetch: Bool
+    let noFetch: Bool
+    let every: TimeInterval?
 
     init(arguments: [String], now: Date = .now) throws {
         var command: Command = .dashboard
@@ -488,6 +581,8 @@ struct Invocation {
         var updateHomebrew: Bool?
         var since: Date?
         var fetch = false
+        var noFetch = false
+        var every: TimeInterval?
         var index = 0
 
         while index < arguments.count {
@@ -519,6 +614,14 @@ struct Invocation {
             case "--fetch":
                 guard !fetch else { throw InvocationError.duplicateOption("--fetch") }
                 fetch = true
+            case "--no-fetch":
+                guard !noFetch else { throw InvocationError.duplicateOption("--no-fetch") }
+                noFetch = true
+            case "--every":
+                guard every == nil else { throw InvocationError.duplicateOption("--every") }
+                index += 1
+                guard index < arguments.count, let interval = RefreshSchedule.parseInterval(arguments[index]) else { throw InvocationError.invalidEvery }
+                every = interval
             case "--since":
                 guard since == nil else { throw InvocationError.duplicateOption("--since") }
                 index += 1
@@ -580,6 +683,18 @@ struct Invocation {
                     command = .sweep(nil)
                 }
                 hasCommand = true
+            case "schedule":
+                guard !hasCommand else { throw InvocationError.duplicateCommand }
+                switch index + 1 < arguments.count ? arguments[index + 1] : nil {
+                case "on": command = .schedule(.on); index += 1
+                case "off": command = .schedule(.off); index += 1
+                default: command = .schedule(.status)
+                }
+                hasCommand = true
+            case "__scheduled-refresh":
+                guard !hasCommand else { throw InvocationError.duplicateCommand }
+                command = .scheduledRefresh
+                hasCommand = true
             case "__complete":
                 guard !hasCommand else { throw InvocationError.duplicateCommand }
                 index += 1
@@ -604,6 +719,8 @@ struct Invocation {
         if full, !command.supportsFull { throw InvocationError.optionNotSupported("--full", command: command) }
         if fetch, !command.supportsFetch { throw InvocationError.optionNotSupported("--fetch", command: command) }
         if since != nil, !command.supportsSince { throw InvocationError.optionNotSupported("--since", command: command) }
+        if noFetch, !command.supportsNoFetch { throw InvocationError.optionNotSupported("--no-fetch", command: command) }
+        if every != nil, !command.supportsEvery { throw InvocationError.optionNotSupported("--every", command: command) }
         if let updateHomebrew, !command.supportsUpdateHomebrew {
             throw InvocationError.optionNotSupported(updateHomebrew ? "--update-homebrew" : "--no-update-homebrew", command: command)
         }
@@ -618,6 +735,8 @@ struct Invocation {
         self.updateHomebrew = updateHomebrew
         self.since = since
         self.fetch = fetch
+        self.noFetch = noFetch
+        self.every = every
     }
 
     /// `30d`, `2w`, `12h`, or a calendar date (`2026-10-01`, local midnight).
@@ -646,6 +765,7 @@ enum InvocationError: LocalizedError {
     case invalidCompletionShell
     case missingShowPackage
     case invalidSince
+    case invalidEvery
     case missingChangelogName
     case missingCatalogItem(String)
     case ambiguousSelector(String, [String])
@@ -662,6 +782,7 @@ enum InvocationError: LocalizedError {
         case .missingShowPackage: "show requires a package name."
         case .missingChangelogName: "changelog requires the name of an app, game, or package."
         case .invalidSince: "--since requires a duration (30d, 2w, 12h) or a date (YYYY-MM-DD)."
+        case .invalidEvery: "--every requires hours or days from 1h to 7d (4h, 1d)."
         case let .missingCatalogItem(selector): "No cached software matches \(selector). Run 'sift refresh' to update the catalog."
         case let .ambiguousSelector(selector, matches): "\(selector) matches multiple records: \(matches.joined(separator: ", "))."
         case .invalidCompletionRequest: "__complete requires a target command."
@@ -690,20 +811,22 @@ private extension Invocation.Command {
         case .completions: "completions"
         case .complete: "completion lookup"
         case .sweep: "changelog sweep"
+        case .schedule: "schedule"
+        case .scheduledRefresh: "the scheduled refresh"
         }
     }
 
     var supportsIncludeAll: Bool {
         switch self {
         case .apps, .log, .show, .changelog, .complete, .updates, .sweep: true
-        case .dashboard, .refresh, .fetch, .completions: false
+        case .dashboard, .refresh, .fetch, .completions, .schedule, .scheduledRefresh: false
         }
     }
 
     var supportsFull: Bool {
         switch self {
         case .show, .changelog, .sweep: true
-        case .dashboard, .refresh, .fetch, .apps, .updates, .log, .completions, .complete: false
+        case .dashboard, .refresh, .fetch, .apps, .updates, .log, .completions, .complete, .schedule, .scheduledRefresh: false
         }
     }
 
@@ -722,7 +845,17 @@ private extension Invocation.Command {
     var supportsUpdateHomebrew: Bool {
         switch self {
         case .refresh: true
-        case .dashboard, .fetch, .apps, .updates, .log, .show, .changelog, .sweep, .completions, .complete: false
+        case .dashboard, .fetch, .apps, .updates, .log, .show, .changelog, .sweep, .completions, .complete, .schedule, .scheduledRefresh: false
         }
+    }
+
+    var supportsNoFetch: Bool {
+        if case .refresh = self { return true }
+        return false
+    }
+
+    var supportsEvery: Bool {
+        if case .schedule(.on) = self { return true }
+        return false
     }
 }

@@ -78,7 +78,7 @@ public enum CatalogRenderer {
                 lines.append(contentsOf: shown)
                 if shown.count < body.count { lines.append("… sift changelog \(item.selector.terminalInline)") }
             }
-            if let source = nativeNotes.sourceURL { lines.append("Source: \(source.terminalInline)") }
+            if let source = nativeNotes.sourceURL { lines.append("Source: \(style.link(source))") }
         } else {
             lines.append("Changelog: sift changelog \(item.selector.terminalInline)")
         }
@@ -93,7 +93,8 @@ public enum CatalogRenderer {
         }
         let newEntries = changelog.newEntries
         let shown = newEntries.isEmpty ? Array(changelog.entries.prefix(1)) : Array(newEntries.prefix(3))
-        lines.append("Changelog: \(changelog.source.terminalInline)\(newEntries.isEmpty ? "" : " · \(newEntries.count) new")")
+        let source = changelog.sourceURL.map { style.link($0, text: changelog.source.terminalInline) } ?? changelog.source.terminalInline
+        lines.append("Changelog: \(source)\(newEntries.isEmpty ? "" : " · \(newEntries.count) new")")
         for entry in shown {
             let date = entry.date.map { "  \(style.label(ChangelogRenderer.dateText($0)))" } ?? ""
             lines.append("")

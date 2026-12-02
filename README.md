@@ -2,7 +2,7 @@
 
 Sift is a macOS-native command-line observer for installed software: what has an update, a log of every version change it has seen, and the changelog of any app, game, or package, read right in the terminal. It supports macOS 15 and later.
 
-`sift refresh` updates apps, packages, versions, and provider release notes. `sift fetch` fetches changelogs for cached updates and recently changed software without repeating the package refresh. `sift changelog` fetches the one changelog you ask for when its cached copy is missing or old; every other command reads cached provider results without touching the network. Cached Homebrew casks also get a quick, read-only check that their recorded Caskroom version still exists.
+`sift refresh` updates apps, packages, versions, and provider release notes, then fetches changelogs for pending updates and recently changed software. `sift fetch` fetches those changelogs alone, without repeating the package refresh, and `sift schedule on` keeps everything current in the background. `sift changelog` fetches the one changelog you ask for when its cached copy is missing or old; every other command reads cached provider results without touching the network. Cached Homebrew casks also get a quick, read-only check that their recorded Caskroom version still exists.
 
 Source: [Codeberg](https://codeberg.org/deppes/Sift) (primary) · [GitHub](https://github.com/deppess/Sift) (mirror)
 
@@ -16,7 +16,7 @@ cd Sift
 swift build -c release
 install "$(swift build -c release --show-bin-path)/sift" /usr/local/bin/sift
 sift refresh
-sift fetch
+sift schedule on   # optional: refresh every 4 hours in the background
 ```
 
 ## What it tracks
@@ -38,11 +38,17 @@ For applications Sift asks the app's own updater first: its Sparkle feed (from I
 
 Sift looks, in order, for a changelog file the package or app bundle installed (CHANGELOG.md, NEWS, a Tor Browser-style ChangeLog.txt), the app's update feed (following its release-notes links), the App Store's version history, Steam's patch notes, Blackmagic's downloads feed, the project's GitHub releases merged with its repository changelog (or, for a repository with neither, its tags and commits), and finally the changelog on the project's website, found from the homepage its package metadata names. A website is read as HTML first, then through the RSS or Atom feed it advertises, then through the release data it embeds for its scripts, and last by rendering it in WebKit when its content is built by JavaScript; nothing on it runs outside WebKit's own sandbox. Helpers installed with another app (DaVinci Resolve's utilities) show that app's changelog. Text that only points somewhere else ("see our website", "please update your browser") doesn't count. Release notes organized by date rather than version (Claude's, Figma's, Zoom's) are shown as a dated log, and the entries after your copy was installed count as new. Sources that only cover part of the history are combined, and a page listing another product's versions is refused rather than shown. When nothing is found it lists where it looked. Sift identifies itself honestly and doesn't work around a site's bot checks, so a site that refuses anything but a mainstream browser (Affinity's help centre) can't be read.
 
-Every changelog Sift reads is kept: entries are stored per version and never removed when a source stops listing them, so a feed that only shows its latest release, or Steam's last hundred posts, builds into a complete history over time. A changelog is reused for six hours, and after that for up to a week while the installed and available versions are still the ones it was fetched for; a new version fetches it again (`sift changelog <name> --fetch` asks now). `sift fetch` warms changelogs for everything with a pending update or a change in the last week, so `sift show` can display what's new without the network. It uses the cached package inventory, not a new provider scan; run `sift refresh` first. A fresh successful lookup is reused even if the source omitted your installed version; a changed installed or available version is checked again.
+Every changelog Sift reads is kept: entries are stored per version and never removed when a source stops listing them, so a feed that only shows its latest release, or Steam's last hundred posts, builds into a complete history over time. A changelog is reused for six hours, and after that for up to a week while the installed and available versions are still the ones it was fetched for; a new version fetches it again (`sift changelog <name> --fetch` asks now). `sift refresh` then warms changelogs for everything with a pending update or a change in the last week, so `sift show` can display what's new without the network (`--no-fetch` skips this). `sift fetch` does only that, from the cached package inventory, without a new provider scan. A fresh successful lookup is reused even if the source omitted your installed version; a changed installed or available version is checked again.
 
-Ctrl+C during `sift fetch` stops scheduling new changelogs, cancels active HTTP requests and page-rendering helpers, and waits for active database writes to finish before exiting with status 130. Completed entries remain cached; a later `sift fetch` picks up what is still due. Individual changelog writes are transactional, so an interrupted run does not leave half-written entries.
+Ctrl+C while `sift refresh` or `sift fetch` fetches changelogs stops scheduling new ones, cancels active HTTP requests and page-rendering helpers, and waits for active database writes to finish before exiting with status 130. Completed entries remain cached; a later `sift fetch` picks up what is still due. Individual changelog writes are transactional, so an interrupted run does not leave half-written entries.
 
 GitHub allows 60 anonymous API requests an hour, which a first look at many packages can use up (Sift then falls back to each project's releases feed, which has only the latest ten). With `GITHUB_TOKEN` or `GH_TOKEN` set, or the GitHub CLI logged in (`gh auth login`; set `SIFT_NO_GH_TOKEN=1` to stop Sift using it), the limit is 5,000. `SIFT_DEBUG=1` traces every request and source decision to standard error.
+
+## Staying current
+
+`sift schedule on` adds a launchd job that refreshes and fetches changelogs every four hours (`--every 2h`, `--every 1d`: an hour to a week), so `sift` and `sift updates` show current data without a refresh by hand. Nothing stays running between runs: launchd starts Sift at background priority, it refreshes, fetches changelogs without the 45-second limit an interactive fetch has, and exits. A run waits while Low Power Mode is on, and runs `brew update` at most once a day. A sleeping Mac catches up once when it wakes. `sift schedule` shows the schedule and `sift schedule off` removes it.
+
+The job runs the `sift` you scheduled it from, with the `PATH` you had then, so npm, uv, and cargo are found as they are in your shell. Tokens aren't copied into it: with neither `GITHUB_TOKEN` nor `GH_TOKEN` in launchd's environment, GitHub requests use the GitHub CLI's login, or go without a token. The job file is `~/Library/LaunchAgents/org.deppes.sift.refresh.plist`.
 
 ## Update log
 
@@ -70,8 +76,8 @@ An unrelated `sift` formula exists in Homebrew Core and provides a binary of the
 
 ```sh
 swift build
-swift run sift refresh
-swift run sift fetch  # warm changelogs separately from the package refresh
+swift run sift refresh       # inventory, then changelogs; --no-fetch skips them
+swift run sift fetch         # changelogs alone, from the cached inventory
 swift run sift               # dashboard
 swift run sift updates       # everything with an update; --all adds dependencies
 swift run sift apps          # applications and where their updates come from

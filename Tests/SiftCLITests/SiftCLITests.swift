@@ -4,6 +4,45 @@ import XCTest
 @testable import SiftCore
 
 final class SiftCLITests: XCTestCase {
+    func testRefreshFetchesUnlessToldNotTo() throws {
+        let refresh = try Invocation(arguments: ["refresh"])
+        XCTAssertFalse(refresh.noFetch)
+        XCTAssertTrue(try Invocation(arguments: ["refresh", "--no-fetch"]).noFetch)
+        XCTAssertThrowsError(try Invocation(arguments: ["fetch", "--no-fetch"]))
+        XCTAssertThrowsError(try Invocation(arguments: ["refresh", "--no-fetch", "--no-fetch"]))
+    }
+
+    func testScheduleTakesAnActionAndAnIntervalOnlyWhenTurnedOn() throws {
+        if case .schedule(.status) = try Invocation(arguments: ["schedule"]).command {} else { XCTFail("expected the status") }
+        if case .schedule(.off) = try Invocation(arguments: ["schedule", "off"]).command {} else { XCTFail("expected off") }
+        let on = try Invocation(arguments: ["schedule", "on", "--every", "6h"])
+        if case .schedule(.on) = on.command {} else { XCTFail("expected on") }
+        XCTAssertEqual(on.every, 6 * 60 * 60)
+        XCTAssertThrowsError(try Invocation(arguments: ["schedule", "--every", "6h"]))
+        XCTAssertThrowsError(try Invocation(arguments: ["refresh", "--every", "6h"]))
+        for interval in ["30m", "0h", "8d", "4", "h"] {
+            XCTAssertThrowsError(try Invocation(arguments: ["schedule", "on", "--every", interval]), interval)
+        }
+        XCTAssertEqual(RefreshSchedule.parseInterval("1d"), 24 * 60 * 60)
+        XCTAssertEqual(RefreshSchedule.describe(4 * 60 * 60), "4 hours")
+        XCTAssertEqual(RefreshSchedule.describe(24 * 60 * 60), "1 day")
+    }
+
+    func testScheduledJobRunsInTheBackgroundWithoutCopyingSecrets() throws {
+        let data = try RefreshSchedule.plist(
+            executable: "/Users/me/.local/bin/sift", interval: 4 * 60 * 60, databasePath: "/tmp/sift.sqlite3", path: "/opt/homebrew/bin:/usr/bin")
+        let job = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+        XCTAssertEqual(job["Label"] as? String, RefreshSchedule.label)
+        XCTAssertEqual(
+            job["ProgramArguments"] as? [String], ["/Users/me/.local/bin/sift", "__scheduled-refresh", "--database", "/tmp/sift.sqlite3"])
+        XCTAssertEqual(job["StartInterval"] as? Int, 14_400)
+        XCTAssertEqual(job["ProcessType"] as? String, "Background")
+        XCTAssertEqual(job["LowPriorityIO"] as? Bool, true)
+        XCTAssertEqual(job["EnvironmentVariables"] as? [String: String], ["PATH": "/opt/homebrew/bin:/usr/bin", "MallocLargeCache": "0"])
+        let scheduled = try Invocation(arguments: ["__scheduled-refresh", "--database", "/tmp/sift.sqlite3"])
+        if case .scheduledRefresh = scheduled.command {} else { XCTFail("expected the scheduled refresh") }
+    }
+
     func testFetchIsASeparateCommandWithRefreshOnlyFlagsRejected() throws {
         if case .fetch = try Invocation(arguments: ["fetch"]).command {} else { XCTFail("expected fetch") }
         XCTAssertThrowsError(try Invocation(arguments: ["refresh", "fetch"]))
@@ -122,6 +161,19 @@ final class SiftCLITests: XCTestCase {
         XCTAssertFalse(script.contains("case $words[2] in"))
     }
 
+    func testCompletedNamesShowTheirVersionUpdateAndKind() {
+        let app = CatalogItem(
+            selector: "app:com.example.megaphone", aliases: ["com.example.megaphone", "Megaphone"], kind: .nativeApp, name: "Megaphone", fullName: nil,
+            installedVersion: "1.1.8", availableVersion: "1.3.2", active: true, bundleIdentifier: nil, path: nil, prefix: nil, tap: nil, ownership: nil,
+            autoUpdates: false, observedAt: Date())
+        XCTAssertEqual(CompletionRenderer.describe(app), "1.1.8 → 1.3.2 · app")
+        let game = CatalogItem(
+            selector: "steam:Balatro", aliases: ["2379780", "Balatro"], kind: .package, name: "Balatro", fullName: nil, installedVersion: "17459173",
+            availableVersion: nil, active: true, bundleIdentifier: nil, path: nil, prefix: nil, tap: nil, ownership: nil, autoUpdates: false,
+            observedAt: Date(), updateSource: RefreshProvider.steamGames.rawValue)
+        XCTAssertEqual(CompletionRenderer.describe(game), "17459173 · Steam package")
+    }
+
     func testCompletionsOfferChangelogFlagsNamesAndShells() {
         let fish = CompletionRenderer.script(for: .fish)
         XCTAssertTrue(fish.contains("-n '__fish_seen_subcommand_from changelog' -l fetch"))
@@ -133,7 +185,10 @@ final class SiftCLITests: XCTestCase {
         XCTAssertTrue(zsh.contains("{_sift_names changelog}"))
         XCTAssertTrue(zsh.contains("completions) _values shell fish bash zsh"))
         XCTAssertTrue(fish.contains("-a fetch -d 'Fetch changelogs"))
-        XCTAssertTrue(bash.contains("refresh fetch apps updates"))
+        XCTAssertTrue(bash.contains("refresh fetch schedule apps updates"))
+        XCTAssertTrue(fish.contains("-l no-fetch"))
+        XCTAssertTrue(bash.contains(#"schedule) words="on off --every" ;;"#))
+        XCTAssertTrue(zsh.contains("'schedule:Refresh automatically in the background'"))
         XCTAssertTrue(zsh.contains("'fetch:Fetch changelogs"))
     }
 

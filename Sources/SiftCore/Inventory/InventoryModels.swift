@@ -123,6 +123,8 @@ public struct RefreshSummary: Codable, Equatable, Sendable {
     public let releaseNotesFailureCount: Int
     public let providerResults: [ProviderRefreshResult]
     public let warningCount: Int
+    /// Changelogs `refresh` looked up after the providers ran; absent with `--no-fetch`.
+    public var changelogLookups: Int?
 
     public init(
         startedAt: Date, finishedAt: Date, status: RefreshStatus, discoveredCount: Int, addedCount: Int, changedCount: Int, unchangedCount: Int,

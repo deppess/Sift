@@ -14,7 +14,7 @@ Sift is an observer. It does not install updates, run in the background, inspect
 - Use Swift 6 and Swift Package Manager.
 - Persist state in SQLite at `~/Library/Application Support/Sift/sift.sqlite3` by default.
 - `sift`, `apps`, `updates`, `log`, `show`, and dynamic completion lookups read cached provider state. They never run providers, make network requests, or write the database (beyond upgrading an earlier 1.x schema in place). A local, read-only Caskroom existence check reports a missing cask installation separately as a cleanup finding, without treating its old cached target as an active update.
-- `sift refresh` is the only command allowed to discover software or run provider commands. `sift fetch` warms changelogs for cached updates and recent changes without running providers; `sift changelog` fetches only the requested item's changelog when its cached copy is missing, more than six hours old with a version it wasn't fetched for, or more than a week old (or `--fetch` is given).
+- `sift refresh` is the only command allowed to discover software or run provider commands. After its providers it warms changelogs for pending updates and recent changes (`--no-fetch` skips that); `sift fetch` does only the warming, without running providers; `sift changelog` fetches only the requested item's changelog when its cached copy is missing, more than six hours old with a version it wasn't fetched for, or more than a week old (or `--fetch` is given).
 - Cached dashboard and Homebrew update output mark data stale after 24 hours; no command refreshes implicitly. Failed or partial refreshes preserve cached data and surface their incomplete status.
 - Human-readable output is compact. Detailed provenance and changelogs belong in detail commands.
 - Version 1.0.0 is the first public release. Its JSON output is stable across 1.x: fields may be added, but none are renamed or removed.
@@ -41,7 +41,7 @@ Sift stores dependency packages (Homebrew formulae and MacPorts ports nobody req
 Explicitly deferred:
 
 - update execution
-- daemons, watchers, notifications, GUI, and TUI
+- daemons, watchers, notifications, GUI, and TUI. The one exception is opt-in: `sift schedule on` adds a launchd job that runs a refresh every few hours and exits; nothing stays running between runs.
 - `softwareupdate`
 - external `mas` dependency
 - pipx, mise, Go binaries, gems, and Squirrel.Mac update servers (no fixtures yet)
@@ -141,8 +141,9 @@ Implemented commands:
 
 ```text
 sift
-sift refresh
+sift refresh [--no-fetch]
 sift fetch
+sift schedule [on [--every <4h|1d>]|off]
 sift show <software>
 sift apps
 sift updates
@@ -162,10 +163,12 @@ Initial global options:
 --since <duration|date>
 --no-color
 --update-homebrew|--no-update-homebrew
+--no-fetch
+--every <hours|days>
 --database <path>
 ```
 
-`refresh` scans standard native application roots, Spotlight candidates, and symlinked bundles, reads `Info.plist` metadata without executing applications, inventories detected Homebrew prefixes (running `brew update` first when a prefix's metadata is over an hour old), npm globals, uv tools, cargo crates, MacPorts, and Steam libraries, resolves Homebrew targets, and checks native applications against their update authority. Providers run concurrently. `fetch` separately warms changelogs for pending/recent changes with a 45-second launch budget. Cache-reading commands do not scan, invoke providers, fetch metadata, or write the database. Dynamic completion reads the existing cache when present and otherwise returns no matches.
+`refresh` scans standard native application roots, Spotlight candidates, and symlinked bundles, reads `Info.plist` metadata without executing applications, inventories detected Homebrew prefixes (running `brew update` first when a prefix's metadata is over an hour old), npm globals, uv tools, cargo crates, MacPorts, and Steam libraries, resolves Homebrew targets, and checks native applications against their update authority. Providers run concurrently. It then warms changelogs for pending/recent changes with a 45-second launch budget, as `fetch` does on its own; its JSON summary adds `changelogLookups`. `schedule on` writes `~/Library/LaunchAgents/org.deppes.sift.refresh.plist` and loads it with `launchctl`: the job runs `sift __scheduled-refresh` every four hours by default at background priority with the scheduling shell's `PATH` (no tokens are copied), skips runs in Low Power Mode, runs `brew update` at most daily, and fetches changelogs for up to fifteen minutes. Cache-reading commands do not scan, invoke providers, fetch metadata, or write the database. Dynamic completion reads the existing cache when present and otherwise returns no matches.
 
 `--json` writes the dashboard as this envelope:
 

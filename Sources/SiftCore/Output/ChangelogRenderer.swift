@@ -25,7 +25,8 @@ public enum ChangelogRenderer {
                 ? "  ·  \(newEntries.count) \(newEntries.count == 1 ? "update" : "updates") since this copy was installed"
                 : "  ·  \(newEntries.count) new \(newEntries.count == 1 ? "version" : "versions")"
         lines.append(header + style.label(newCount))
-        lines.append(style.label("Changelog from \(changelog.source.terminalInline) · \(count(changelog.entries.count, changelog))"))
+        let source = changelog.sourceURL.map { style.link($0, text: changelog.source.terminalInline) } ?? changelog.source.terminalInline
+        lines.append(style.label("Changelog from \(source) · \(count(changelog.entries.count, changelog))"))
         if let stale = changelog.staleReason { lines.append(style.warning(stale.terminalInline)) }
 
         let shown: [ChangelogEntry]
@@ -44,12 +45,12 @@ public enum ChangelogRenderer {
                 body.isEmpty
                     ? style.label("  (no details given)")
                     : body.split(separator: "\n", omittingEmptySubsequences: false).map { "  \($0)" }.joined(separator: "\n"))
-            if full, let url = entry.sourceURL, url != changelog.sourceURL { lines.append(style.label("  \(url.terminalInline)")) }
+            if full, let url = entry.sourceURL, url != changelog.sourceURL { lines.append(style.label("  \(style.link(url))")) }
         }
         let hidden = changelog.entries.count - shown.count
         lines.append("")
         if hidden > 0 { lines.append(style.label("\(count(hidden, changelog, older: true)) · sift changelog \(changelog.selector.terminalInline) --all")) }
-        if let url = changelog.sourceURL { lines.append(style.label("Source: \(url.terminalInline)")) }
+        if let url = changelog.sourceURL { lines.append(style.label("Source: \(style.link(url))")) }
         return lines.joined(separator: "\n").trimmingCharacters(in: .newlines)
     }
 

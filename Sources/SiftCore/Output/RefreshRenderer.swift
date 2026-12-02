@@ -15,6 +15,7 @@ public enum RefreshRenderer {
             "Release notes fetched: \(summary.releaseNotesFetchedCount)",
             "Warnings: \(summary.warningCount == 0 ? "0" : style.warning(String(summary.warningCount)))"
         ]
+        if let lookups = summary.changelogLookups { lines.append("Changelog lookups: \(lookups)") }
         if !summary.providerResults.isEmpty {
             lines.append("")
             lines.append(style.heading("Providers"))

@@ -26,7 +26,7 @@ public enum LogRenderer {
         try JSONOutput.encode(entries)
     }
 
-    static func sourceLabel(_ source: String) -> String {
+    public static func sourceLabel(_ source: String) -> String {
         switch source {
         case "app": "App"
         case "homebrew": "Homebrew"

@@ -142,6 +142,17 @@ final class ResourceUseTests: XCTestCase {
         XCTAssertEqual(try database.scalarInt("PRAGMA journal_size_limit;"), 4_194_304)
     }
 
+    func testRefreshReportsItsChangelogLookupsOnlyWhenItFetched() throws {
+        var summary = RefreshSummary(
+            startedAt: Date(timeIntervalSince1970: 0), finishedAt: Date(timeIntervalSince1970: 1), status: .success, discoveredCount: 1, addedCount: 0,
+            changedCount: 0, unchangedCount: 1, inactiveCount: 0, warningCount: 0)
+        XCTAssertFalse(RefreshRenderer.humanReadable(summary).contains("Changelog lookups"))
+        XCTAssertFalse(try RefreshRenderer.json(summary).contains("changelogLookups"))
+        summary.changelogLookups = 3
+        XCTAssertTrue(RefreshRenderer.humanReadable(summary).contains("Changelog lookups: 3"))
+        XCTAssertTrue(try RefreshRenderer.json(summary).contains(#""changelogLookups" : 3"#))
+    }
+
     private func mockedConfiguration() -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [MetadataURLProtocol.self]

@@ -65,7 +65,7 @@ final class SiftIntegrationTests: XCTestCase {
 
     func testRefreshAndAppsUseActualNativeInventory() throws {
         let database = root.appending(path: "inventory.sqlite3")
-        let refresh = try Self.run(executable: executable, ["refresh", "--json", "--database", database.path])
+        let refresh = try Self.run(executable: executable, ["refresh", "--no-fetch", "--json", "--database", database.path])
         XCTAssertTrue([0, 1].contains(refresh.status))
         let summary = try JSONSerialization.jsonObject(with: Data(refresh.stdout.utf8)) as? [String: Any]
         XCTAssertTrue((summary?["discoveredCount"] as? Int ?? 0) > 0)
@@ -132,7 +132,7 @@ final class SiftIntegrationTests: XCTestCase {
 
     func testConcurrentCachedReadsKeepDatabaseHealthy() throws {
         let database = root.appending(path: "concurrent.sqlite3")
-        let refresh = try Self.run(executable: executable, ["refresh", "--json", "--database", database.path])
+        let refresh = try Self.run(executable: executable, ["refresh", "--no-fetch", "--json", "--database", database.path])
         XCTAssertTrue([0, 1].contains(refresh.status))
         let group = DispatchGroup()
         let results = ProcessResults()

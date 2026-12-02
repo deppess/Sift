@@ -177,4 +177,21 @@ final class OutputTests: XCTestCase {
         XCTAssertEqual("visible \u{202E}text\u{2066}!\u{200B}\u{200D}\u{FEFF}".terminalText, "visible text!")
         XCTAssertEqual("cafe \u{2615} \u{1F642}".terminalText, "cafe \u{2615} \u{1F642}")
     }
+
+    func testSourcesAreClickableOnlyOnATerminalAndOnlyAsPlainWebAddresses() {
+        let styled = TerminalStyle(enabled: true)
+        XCTAssertEqual(
+            styled.link("https://github.com/cli/cli/releases"),
+            "\u{1B}]8;;https://github.com/cli/cli/releases\u{1B}\\https://github.com/cli/cli/releases\u{1B}]8;;\u{1B}\\")
+        XCTAssertEqual(styled.link("https://example.com", text: "Example"), "\u{1B}]8;;https://example.com\u{1B}\\Example\u{1B}]8;;\u{1B}\\")
+        XCTAssertEqual(TerminalStyle(enabled: false).link("https://example.com"), "https://example.com")
+        // Feed-supplied addresses that could end the sequence, start another, or open something else.
+        let hostile = [
+            "https://example.com/\u{1B}]8;;https://evil.test\u{1B}\\", "https://example.com/\u{07}x", "https://example.com/a b", "javascript:alert(1)",
+            "file:///etc/passwd"
+        ]
+        for hostile in hostile {
+            XCTAssertFalse(styled.link(hostile).contains("\u{1B}"), hostile)
+        }
+    }
 }

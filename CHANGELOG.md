@@ -3,6 +3,14 @@
 ## Unreleased
 
 - Make `sift -h` and `sift --help` scannable, with commands, options, and examples; argument errors now point to help instead of printing a long usage line.
+- Make changelog sources clickable in terminals that support links (OSC 8): the `Source:` address and the source's name in `sift changelog`, `sift show`, and per-version links with `--full`. Piped output is unchanged.
+- Complete names after `changelog`, `show`, `log`, and `apps` by the name you know, with the installed version, any update waiting, and what kind of item it is; a name two items share completes as their selectors.
+
+### Staying current
+
+- `sift refresh` now fetches changelogs for pending updates and recent changes after refreshing, so one command does both; `--no-fetch` skips them. Its JSON summary adds `changelogLookups`.
+- `sift schedule on` refreshes in the background every four hours (`--every 1h` to `--every 7d`) through a launchd job; `sift schedule` shows it and `sift schedule off` removes it. Runs are low priority, wait while Low Power Mode is on, and update Homebrew at most once a day.
+- Ctrl+C or a SIGTERM while changelogs are fetched stops them safely in `refresh` as well as `fetch`.
 
 ### Speed and memory
 
