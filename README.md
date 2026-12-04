@@ -72,6 +72,18 @@ A cache from an earlier 1.x release is upgraded in place the first time a newer 
 
 An unrelated `sift` formula exists in Homebrew Core and provides a binary of the same name. This project intentionally retains the name. Do not expect `brew install sift` to install this project. A future Homebrew distribution would use a custom tap, but both binaries cannot coexist in the same Homebrew prefix.
 
+## Verify
+
+Each release ships a `SHA256SUMS` file signed with the project's SSH key. Download your archive with `SHA256SUMS` and `SHA256SUMS.sig` from the same release, then check the signature and the checksum:
+
+```sh
+echo 'deppes.git@pm.me namespaces="file" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJX21Jb4b349/xfKlNPQAMQ/z+Dak4+17q0gDtOjjlmK' > allowed_signers
+ssh-keygen -Y verify -f allowed_signers -I deppes.git@pm.me -n file -s SHA256SUMS.sig < SHA256SUMS
+shasum -a 256 -c --ignore-missing SHA256SUMS
+```
+
+Commits and tags are signed too, and Codeberg and GitHub show them as Verified.
+
 ## Build and test
 
 ```sh
